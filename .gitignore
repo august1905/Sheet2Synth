@@ -1,0 +1,11 @@
+# Allowlist: this folder is also the app's default output folder, so every
+# conversion lands here as "<Song title>/". Only the source is tracked.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/sheet2synth/
+!/tests/
+
+__pycache__/
+*.pyc
