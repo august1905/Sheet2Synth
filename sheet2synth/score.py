@@ -32,7 +32,7 @@ def _last(stream_, cls):
 def read_chunk(paths, n_staves):
     """Return dict with measures + attributes, or None."""
     measures, attrs = [], {"fifths": None, "time": None, "clefs_first": [],
-                           "clefs_last": []}
+                           "clefs_last": [], "bpm": None}
     for path in paths:
         try:
             sc = converter.parse(path)
@@ -45,6 +45,8 @@ def read_chunk(paths, n_staves):
         if attrs["time"] is None:
             ts = _first(sc, meter.TimeSignature)
             attrs["time"] = (ts.numerator, ts.denominator) if ts is not None else None
+        if attrs["bpm"] is None:
+            attrs["bpm"] = metronome_bpm(sc)
         per_staff = []
         for st in staves:
             if st is None:
@@ -109,6 +111,22 @@ def read_chunk(paths, n_staves):
     return {"measures": measures, **attrs}
 
 
+def metronome_bpm(sc):
+    """Quarter-note tempo of the first metronome mark with a number (a printed
+    "♩ = 72" or a <sound tempo>), or None. Tempo words alone don't count."""
+    from music21 import tempo
+    for t in sc.recurse().getElementsByClass(tempo.MetronomeMark):
+        if getattr(t, "numberImplicit", False):
+            continue
+        try:
+            q = t.getQuarterBPM()
+        except Exception:
+            q = None
+        if q and q > 0:
+            return float(q)
+    return None
+
+
 def _clef_name(c):
     if c is None:
         return None
@@ -145,24 +163,121 @@ def expand_repeats(measures):
     return out
 
 
-def stitch(chunks, time_sig=None, do_repeats=False):
+def _bar_ts(m):
+    """(num, den) of a time signature printed in this bar, or None."""
+    for st in m["staves"]:
+        if st and st.get("m21") is not None:
+            for t in st["m21"].recurse().getElementsByClass(meter.TimeSignature):
+                return t.numerator, t.denominator
+    return None
+
+
+METERS = (1.5, 2.0, 3.0, 4.0, 4.5, 6.0)   # bar lengths (quarters) a section may be in
+
+
+def _bar_lens(m):
+    """The lengths the staves of a bar fill (a voice slip inflates one staff only)."""
+    return {round(st["len"], 3) for st in m["staves"] if st and st["events"]} or {round(m["len"], 3)}
+
+
+def _support(bars, length):
+    return sum(any(abs(x - length) < 1e-3 for x in b) for b in bars) / max(1, len(bars))
+
+
+def infer_time_sig(chunks):
+    """A time signature from the bar lengths when the OMR read none (Hugo's
+    "C", Anomalie's 4/4 on a cut-off first system): the length most bars fill."""
+    bars = [_bar_lens(m) for ch in chunks for m in ch["data"]["measures"]]
+    if len(bars) < 4:
+        return None
+    best = max(METERS, key=lambda c: _support(bars, c))
+    return bar_sig(best) if _support(bars, best) >= 0.4 else None
+
+
+def section_meters(measures, ts_len, w=8):
+    """Bar length in effect for every bar: the piece's meter, unless the bars
+    around (+-w) clearly fill another one (Ballade No. 1: a 4/4 Largo, then 6/4,
+    then a 2/2 coda; Audiveris reads only the first). A lone flip is smoothed out."""
+    bars = [_bar_lens(m) for m in measures]
+    pick = []
+    for i in range(len(bars)):
+        win = bars[max(0, i - w):i + w + 1]
+        best = max(METERS, key=lambda c: _support(win, c))
+        sb, s0 = _support(win, best), _support(win, ts_len)
+        pick.append(best if abs(best - ts_len) > 1e-3 and sb >= 0.4 and sb >= s0 + 0.25 else ts_len)
+    out = []
+    for i in range(len(pick)):
+        win = pick[max(0, i - 4):i + 5]
+        out.append(max(win, key=win.count))
+    return out
+
+
+def merge_split_bars(measures, ts_len):
+    """Two short bars of one system that add up to exactly one bar are one bar
+    the OMR split at a false barline (George Collier videos: a grey playback
+    cursor read as a barline, bars 25 and 31 became 2+2 and 3+1 beats). Never
+    at a repeat barline, a bar with its own time signature, or in a system whose
+    meter differs (real 2/4 bars in a 4/4 piece)."""
+    def own_meter(x):
+        tt = x.get("meter")  # the time signature in effect in its system
+        return (tt and abs(4.0 * tt[0] / tt[1] - ts_len) > 1e-3) or _bar_ts(x) is not None
+    out = []
+    for m in measures:
+        p = out[-1] if out else None
+        ts_len = m.get("nominal") or ts_len  # the section's meter
+        if (p is not None and p["chunk"] == m["chunk"] and p["len"] < ts_len - 1e-3
+                and m["len"] < ts_len - 1e-3 and abs(p["len"] + m["len"] - ts_len) < 1e-3
+                and not p.get("merged") and not p["rep_end"] and not m["rep_start"]
+                and not own_meter(p) and not own_meter(m)):
+            off = p["len"]
+            staves = []
+            for a, b in zip(p["staves"], m["staves"]):
+                if not (a or b):
+                    staves.append(a)
+                    continue
+                a = a or {"events": [], "len": 0.0}
+                b = b or {"events": [], "len": 0.0}
+                staves.append(dict(a, events=a["events"] + [(o + off, d, ps, g) for o, d, ps, g in b["events"]],
+                                   len=off + b["len"]))
+            out[-1] = dict(p, staves=staves, len=ts_len, merged=True, rep_end=m["rep_end"],
+                           ending=max(p["ending"], m["ending"]),
+                           chords=p["chords"] + [(o + off, f) for o, f in m["chords"]])
+        else:
+            out.append(m)
+    return out
+
+
+def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
     """chunks: list of dicts with 'data' (read_chunk result) and 't'.
+    pad_short=False (time signature inferred, not read): a short bar keeps its
+    length (Hugo's 3/4 bars in a piece whose "C" Audiveris didn't read).
     Returns (notes, measures_meta, chunk_beats)."""
     ts_len = (4.0 * time_sig[0] / time_sig[1]) if time_sig else None
     all_meas = []
     for ci, ch in enumerate(chunks):
+        cur = ch["data"].get("time")
         for m in ch["data"]["measures"]:
-            all_meas.append(dict(m, chunk=ci))
+            cur = _bar_ts(m) or cur  # a 2/4 bar keeps 2/4 until the next signature
+            all_meas.append(dict(m, chunk=ci, meter=cur))
+    if ts_len:
+        for m, nominal in zip(all_meas, section_meters(all_meas, ts_len)):
+            m["nominal"] = nominal
+        all_meas = merge_split_bars(all_meas, ts_len)
     if do_repeats:
         all_meas = expand_repeats(all_meas)
     notes, pos, meta = [], 0.0, []
     chunk_beats = [0.0] * len(chunks)
     for mi, m in enumerate(all_meas):
         L = m["len"]
+        ts_len = m.get("nominal") or ts_len  # the meter of this bar's section
         lens = [st["len"] for st in m["staves"] if st and st["events"]]
         pickup = (mi == 0 and ts_len and lens and max(lens) <= ts_len * 0.75
                   and max(lens) - min(lens) < 0.26)
-        if ts_len and L <= ts_len * 1.5:
+        late = ts_len and any(o >= ts_len + 1e-6 for st in m["staves"] if st
+                              for o, _, _, _ in st["events"])
+        if ts_len and L <= ts_len * 1.5 and not late and (pad_short or L > ts_len):
+            # (notes the OMR put past the barline keep their bar's length: they
+            # were dropped, 102 of Sunny's sheet notes; the audio times them)
             L = ts_len
         for si, st in enumerate(m["staves"]):
             if not st:
@@ -191,7 +306,7 @@ def stitch(chunks, time_sig=None, do_repeats=False):
                     notes.append({"start": s, "dur": max(0.05, d), "pitch": p,
                                   "hand": hand, "measure": mi})
         meta.append({"start": pos, "len": L, "chords": m["chords"],
-                     "chunk": m["chunk"]})
+                     "chunk": m["chunk"], "nominal": ts_len})
         chunk_beats[m["chunk"]] += L
         pos += L
     return notes, meta, chunk_beats
@@ -263,16 +378,28 @@ def apply_swing(notes, ratio):
 
 # ---------------------------------------------------------------- writing
 def write_midi(notes, path, bpm, time_sig=None, tracks=(("R", "Right Hand"), ("L", "Left Hand")),
-               program=0):
+               program=0, tempos=None):
+    """Grid MIDI at `bpm`; tempos=[(beat, bpm)] writes that tempo map instead
+    (a MusicXML score's tempo marks, a MIDI file's own tempo changes)."""
     tpb = 480
     mf = mido.MidiFile(ticks_per_beat=tpb)
     t0 = mido.MidiTrack()
     mf.tracks.append(t0)
     t0.append(mido.MetaMessage("track_name", name="Tempo", time=0))
-    t0.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0))
+    tmap = sorted((max(0, int(round(b * tpb))), v) for b, v in (tempos or []) if v and v > 0)
+    if not tmap or tmap[0][0] > 0:
+        tmap.insert(0, (0, bpm))
+    t0.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(tmap[0][1]), time=0))
     if time_sig:
         t0.append(mido.MetaMessage("time_signature", numerator=time_sig[0],
                                    denominator=time_sig[1], time=0))
+    last, cur = 0, mido.bpm2tempo(tmap[0][1])
+    for tick, v in tmap[1:]:
+        if mido.bpm2tempo(v) == cur:   # a mark repeating the tempo in effect
+            continue
+        cur = mido.bpm2tempo(v)
+        t0.append(mido.MetaMessage("set_tempo", tempo=cur, time=tick - last))
+        last = tick
     t0.append(mido.MetaMessage("end_of_track", time=0))
     for ch, (hand, name) in enumerate(tracks):
         tr = mido.MidiTrack()
@@ -312,8 +439,22 @@ def write_midi(notes, path, bpm, time_sig=None, tracks=(("R", "Right Hand"), ("L
     mf.save(path)
 
 
+def bar_sig(length, time_sig=None):
+    """Time signature holding a bar of `length` quarters: the piece's own when
+    it fits, else an exact one (13/8), else the next 1/16 up (never overfull)."""
+    if time_sig and abs(length - 4.0 * time_sig[0] / time_sig[1]) < 1e-6:
+        return tuple(time_sig)
+    for d in ((time_sig[1],) if time_sig else ()) + (4, 8, 16):
+        n = length * d / 4
+        if abs(n - round(n)) < 1e-6 and round(n) >= 1:
+            return int(round(n)), d
+    return max(1, int(-(-length * 4 // 1))), 16
+
+
 def write_musicxml(chunks, path, n_staves, fifths, time_sig, clefs, do_repeats=False):
-    """Editable score built from the OMR measures (open in MuseScore to fix)."""
+    """Editable score built from the OMR measures (open in MuseScore to fix).
+    No time signature read: each bar gets one of its own length wherever the
+    length changes (music21 would otherwise re-bar the whole score: 50 -> 94)."""
     sc = stream.Score()
     names = ["Right Hand", "Left Hand"] + [f"Staff {i}" for i in range(3, 10)]
     parts = [stream.PartStaff(id=f"P{i}") for i in range(n_staves)]
@@ -322,7 +463,9 @@ def write_musicxml(chunks, path, n_staves, fifths, time_sig, clefs, do_repeats=F
     all_meas = [m for ch in chunks for m in ch["data"]["measures"]]
     if do_repeats:
         all_meas = expand_repeats(all_meas)
+    prev_sig = None
     for mi, m in enumerate(all_meas):
+        sig = None if time_sig else bar_sig(m["len"])
         for si in range(n_staves):
             src = m["staves"][si] if si < len(m["staves"]) else None
             mm = copy.deepcopy(src["m21"]) if src else stream.Measure()
@@ -336,11 +479,20 @@ def write_musicxml(chunks, path, n_staves, fifths, time_sig, clefs, do_repeats=F
                     mm.insert(0, key.KeySignature(fifths))
                 if time_sig:
                     mm.insert(0, meter.TimeSignature(f"{time_sig[0]}/{time_sig[1]}"))
+            if sig and sig != prev_sig:
+                for e in list(mm.recurse().getElementsByClass(meter.TimeSignature)):
+                    e.activeSite.remove(e)
+                mm.insert(0, meter.TimeSignature(f"{sig[0]}/{sig[1]}"))
             parts[si].append(mm)
+        prev_sig = sig or prev_sig
     for p in parts:
         sc.insert(0, p)
     sc.insert(0, layout_group(parts))
-    sc.write("musicxml", fp=path)
+    try:
+        sc.write("musicxml", fp=path)
+    except Exception:  # music21 re-notation trips over OMR voice ids: export as read
+        sc.splitAtDurations(recurse=True)
+        sc.write("musicxml", fp=path, makeNotation=False)
 
 
 def layout_group(parts):

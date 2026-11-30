@@ -1,4 +1,8 @@
-"""Minimal desktop window: paste a link, press Convert."""
+"""Desktop entry point.
+
+``main()`` opens the full-screen pywebview app (sheet2synth/app). If pywebview or the
+WebView2 runtime is unavailable it falls back to the minimal Tkinter window below.
+"""
 import os
 import queue
 import subprocess
@@ -7,7 +11,6 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from . import pipeline
 
 
 class App:
@@ -58,19 +61,24 @@ class App:
         if not v["source"]:
             self.write("Paste a link first.")
             return
-        argv = [v["source"], "-o", v["out"]]
+        opts = []
         for k in ("key", "time", "bpm", "swing"):
             if v[k]:
-                argv += [f"--{k}", v[k]]
+                opts += [f"--{k}", v[k]]
         if not self.guitar.get():
-            argv.append("--no-guitar")
+            opts.append("--no-guitar")
         self.btn.configure(state="disabled")
-        threading.Thread(target=self.work, args=(argv, v["out"]), daemon=True).start()
+        threading.Thread(target=self.work, args=(v["source"], v["out"], opts), daemon=True).start()
 
-    def work(self, argv, out):
+    def work(self, source, root, opts):
+        """Worker thread: never touches Tk widgets (only self.write / root.after)."""
+        out = None
         try:
-            ap_args = pipeline.build_parser().parse_args(argv)
-            pipeline.run(ap_args, log=self.write)
+            from . import pipeline
+            out, title = song_folder(source, root)
+            self.write(f"Output folder: {out}")
+            argv = [source, "-o", out] + (["--title", title] if title else []) + opts
+            pipeline.run(pipeline.build_parser().parse_args(argv), log=self.write)
             self.write("Finished. Open synthesia.mid in Synthesia.")
             open_folder(out)
         except SystemExit as e:
@@ -78,7 +86,22 @@ class App:
         except Exception as e:
             self.write(f"Error: {e}")
         finally:
-            self.btn.configure(state="normal")
+            if out and os.path.isdir(out) and not os.path.isfile(os.path.join(out, "synthesia.mid")):
+                import shutil   # failed: remove the half-made song folder
+                shutil.rmtree(out, ignore_errors=True)
+            self.root.after(0, lambda: self.btn.configure(state="normal"))
+
+
+def song_folder(source, root):
+    """A new song folder under the output root, named like the desktop app does
+    (the root itself is the library: songs never go loose into it)."""
+    from .app.api import safe_folder_name, unique_folder, youtube_info
+    if os.path.exists(source):
+        title = os.path.splitext(os.path.basename(source))[0]
+    else:
+        title = (youtube_info(source) or {}).get("title") or ""
+    os.makedirs(root, exist_ok=True)
+    return unique_folder(root, safe_folder_name(title)), title or None
 
 
 def open_folder(path):
@@ -93,10 +116,26 @@ def open_folder(path):
         pass
 
 
-def main():
+def main_tk():
     root = tk.Tk()
     App(root)
     root.mainloop()
+
+
+def main():
+    if not os.environ.get("SHEET2SYNTH_TK"):
+        try:
+            import webview  # noqa: F401
+        except ImportError:
+            print("pywebview not installed - using the basic window (pip install pywebview)")
+        else:
+            from .app import desktop
+            try:
+                desktop.run(debug=bool(os.environ.get("SHEET2SYNTH_DEBUG")))
+                return
+            except Exception as e:  # e.g. no WebView2 runtime
+                print(f"Full-screen app failed to start ({e}); using the basic window.")
+    main_tk()
 
 
 if __name__ == "__main__":

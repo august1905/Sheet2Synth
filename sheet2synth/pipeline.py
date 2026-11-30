@@ -1,39 +1,200 @@
-"""sheet2synth: YouTube sheet-music video -> Synthesia MIDI + guitar tab."""
+"""sheet2synth: sheet music -> Synthesia MIDI + guitar tab.
+
+Sources: a YouTube link or video of scrolling / page-turning sheet music, or
+sheet-music files (PDF, page images, MusicXML, MIDI) with an optional
+performance recording (--recording). The sheet decides which notes are
+played; the audio (the video's, or the recording) decides when, how long and
+how loud (see align.py)."""
 import argparse
+import datetime
+import glob
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
 import cv2
 import numpy as np
 
-from . import guitar, omr, prefix, score, video
+from . import guitar, omr, prefix, score, sheets, video
+from .sheets import AUDIO_EXTS, IMAGE_EXTS, MIDI_EXTS, MUSICXML_EXTS, PDF_EXTS
 
 CLEF_TH = 0.7
+STAGES = ("download", "frames", "omr", "transcribe", "align", "write", "done")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg")
+SHEET_EXTS = PDF_EXTS + IMAGE_EXTS + MUSICXML_EXTS + MIDI_EXTS
+SHEET_KINDS = ("pdf", "image", "musicxml", "midi")
+PAGE_KINDS = ("pdf", "image")
+DEFAULT_BPM = 100        # grid tempo of a sheet file with no tempo mark and no --bpm
+HANDS_MIDI = "input_hands.mid"   # work/: a MIDI source with hand tracks (its unaligned synthesia.mid)
+URL_RE = re.compile(r"(?i)^([a-z][a-z0-9+.\-]*://|www\.|youtu\.be/|(m\.|music\.)?youtube\.com/)")
 
 
-def fetch(src, work, want_audio=False, log=print):
+def source_kind(src):
+    """"youtube" (any link), "video", "pdf", "image", "musicxml", "midi",
+    "audio" or "unknown", by extension. "unknown" is handled as before (a
+    local file is read as a video, anything else goes to yt-dlp)."""
+    s = str(src or "").strip()
+    if URL_RE.match(s):
+        return "youtube"
+    ext = os.path.splitext(s)[1].lower()
+    for kind, exts in (("video", VIDEO_EXTS), ("pdf", PDF_EXTS), ("image", IMAGE_EXTS),
+                       ("musicxml", MUSICXML_EXTS), ("midi", MIDI_EXTS), ("audio", AUDIO_EXTS)):
+        if ext in exts:
+            return kind
+    return "unknown"
+
+
+class Cancelled(Exception):
+    """run()/realign() stopped because the cancel event was set."""
+
+
+def _hooks(progress, cancel):
+    def check():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
+
+    def prog(stage, frac, detail="", final=False):
+        if not final:  # once the outputs are being written, finish them
+            check()
+        if progress:
+            progress(stage, float(min(1.0, max(0.0, frac))), detail)
+    return prog, check
+
+
+def fetch(src, work, log=print, prog=None, check=None):
+    """Video (for the sheet) + audio (the timing truth). Returns
+    (video_path, audio_path or None, title)."""
+    from . import audio
+    if not os.path.exists(src) and "://" not in src and (
+            os.path.isabs(src) or os.path.splitext(src)[1].lower() in VIDEO_EXTS):
+        raise FileNotFoundError(f"video file not found: {src}")
     if os.path.exists(src):
-        return src, (src if want_audio else None)
-    import yt_dlp
-    vid = os.path.join(work, "video.%(ext)s")
+        old = [p for p in glob.glob(os.path.join(glob.escape(work), "audio.*"))
+               if not p.endswith(".part")]
+        apath = old[0] if old else audio.extract(src, os.path.join(work, "audio"))
+        if prog:
+            prog("download", 1.0)
+        return src, apath, os.path.splitext(os.path.basename(src))[0]
     fmt = ("bestvideo[height<=1080][vcodec^=avc1]/bestvideo[height<=1080][ext=mp4]/"
            "best[height<=1080][ext=mp4]/best")
-    with yt_dlp.YoutubeDL({"format": fmt, "outtmpl": vid, "quiet": True,
-                           "noprogress": True}) as y:
-        info = y.extract_info(src, download=True)
-        vpath = y.prepare_filename(info)
-    apath = None
-    if want_audio:
-        with yt_dlp.YoutubeDL({"format": "bestaudio[ext=m4a]/bestaudio",
-                               "outtmpl": os.path.join(work, "audio.%(ext)s"),
-                               "quiet": True, "noprogress": True}) as y:
-            info = y.extract_info(src, download=True)
-            apath = y.prepare_filename(info)
+    seen = set()
+    vpath, info = _ytdl(src, work, fmt, "video", "video", 0.0, 0.8, log, prog, check, seen)
+    try:
+        apath, _ = _ytdl(src, work, "bestaudio[ext=m4a]/bestaudio", "audio", "audio", 0.8, 1.0,
+                         log, prog, check, seen)
+    except Exception as e:
+        if isinstance(e, Cancelled):
+            raise
+        log(f"audio download failed ({e}); the MIDI will not be aligned")
+        apath = None
     log(f"downloaded: {info.get('title', '')}")
-    return vpath, apath
+    return vpath, apath, info.get("title") or "Untitled"
+
+
+def _ytdl(src, work, fmt, name, part, w0, w1, log, prog, check, seen=None):
+    """yt-dlp download of `src` in format `fmt` to work/<name>.<ext>; progress
+    in the "download" stage from w0 to w1. Returns (path, info)."""
+    import yt_dlp
+    seen = set() if seen is None else seen
+
+    def hook(d):
+        if check:
+            check()
+        tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+        if prog and tot and d.get("downloaded_bytes") is not None:
+            prog("download", w0 + (w1 - w0) * d["downloaded_bytes"] / tot, part)
+
+    class _Log:  # yt-dlp messages go to our log, not the console
+        def debug(self, msg):
+            pass
+
+        info = debug
+
+        def warning(self, msg):
+            if msg not in seen:
+                seen.add(msg)
+                log(f"yt-dlp: {msg}")
+
+        def error(self, msg):
+            log(f"yt-dlp error: {msg}")
+
+    opts = {"format": fmt, "outtmpl": os.path.join(work, name + ".%(ext)s"), "quiet": True,
+            "noprogress": True, "progress_hooks": [hook], "logger": _Log(),
+            # DASH m4a needs ffmpeg to "fix"; WebView2/Chromium and PyAV play it as is
+            "fixup": "never"}
+    if shutil.which("node"):  # YouTube's JS challenges (yt-dlp-ejs); deno is the default
+        opts["js_runtimes"] = {"node": {}}
+    try:
+        with yt_dlp.YoutubeDL(opts) as y:
+            info = y.extract_info(src, download=True)
+            return y.prepare_filename(info), info
+    except yt_dlp.utils.DownloadError:
+        if check:
+            check()
+        raise
+
+
+def _audio_files(work):
+    return [p for p in glob.glob(os.path.join(glob.escape(work), "audio.*"))
+            if not p.endswith((".part", ".ytdl"))]
+
+
+def fetch_recording(src, work, log=print, prog=None, check=None):
+    """The performance recording that times a sheet-file conversion -> work/
+    audio.<ext>: a YouTube link (audio only), a video file (its audio track) or
+    an audio file (copied as is). Returns the path. A second run into the same
+    folder with the same recording reuses it (and its cached transcription)."""
+    from . import audio
+    src = str(src).strip()
+    marker = os.path.join(work, "recording.json")
+    have = _audio_files(work)
+    try:
+        with open(marker, encoding="utf-8") as f:
+            same = json.load(f).get("source") == src
+    except (OSError, ValueError, AttributeError):
+        same = False
+    if same and have:
+        log(f"recording: {os.path.basename(have[0])} (already fetched)")
+        if prog:
+            prog("download", 1.0)
+        return have[0]
+    for p in have + [os.path.join(work, "transcription.npz")]:   # another recording's
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    kind = source_kind(src)
+    if os.path.isfile(src):
+        import av
+        try:
+            with av.open(src) as f:
+                has_audio = bool(f.streams.audio)
+        except Exception as e:  # noqa: BLE001  (av.error.*: not a media file)
+            raise ValueError(f"cannot read the recording {os.path.basename(src)} ({e})") from None
+        if not has_audio:
+            raise ValueError(f"the recording has no audio track: {src}")
+        if kind == "audio":
+            apath = os.path.join(work, "audio" + os.path.splitext(src)[1].lower())
+            shutil.copyfile(src, apath)
+        else:  # a video: its audio track (remuxed, no re-encode)
+            apath = audio.extract(src, os.path.join(work, "audio"))
+    elif kind == "youtube":
+        apath, info = _ytdl(src, work, "bestaudio[ext=m4a]/bestaudio", "audio", "recording",
+                            0.0, 1.0, log, prog, check)
+        log(f"recording downloaded: {info.get('title', '')}")
+    else:
+        raise FileNotFoundError(f"recording not found: {src}")
+    if not apath or not os.path.isfile(apath):
+        raise ValueError(f"no audio could be taken from the recording {src}")
+    with open(marker, "w", encoding="utf-8") as f:
+        json.dump({"source": src}, f, ensure_ascii=False)
+    log(f"recording: {src} -> work/{os.path.basename(apath)}")
+    if prog:
+        prog("download", 1.0)
+    return apath
 
 
 def parse_time_sig(s):
@@ -43,17 +204,75 @@ def parse_time_sig(s):
     return int(a), int(b)
 
 
-def run(args, log=print):
+def _time_arg(s):
+    """--time is checked up front, not after the download and frame scan."""
+    try:
+        a, b = parse_time_sig(s)
+    except ValueError:
+        a = b = 0
+    if not (1 <= a <= 32 and b in (1, 2, 4, 8, 16, 32)):
+        raise argparse.ArgumentTypeError(f"time signature must look like 4/4 or 6/8, not {s!r}")
+    return s
+
+
+def _key_arg(s):
+    try:
+        n = prefix.parse_key(s)
+    except (ValueError, IndexError):
+        n = None
+    if n is None or not -7 <= n <= 7:
+        raise argparse.ArgumentTypeError(f"unknown key {s!r} (e.g. Eb, F#m, -3)")
+    return s
+
+
+def _inputs(args):
+    """Check the sources up front (before any folder is made). Returns
+    (kind, files, recording): files = [source] + more for sheet pages."""
+    kind = source_kind(args.source)
+    more = [str(m) for m in (getattr(args, "more", None) or [])]
+    rec = str(getattr(args, "recording", None) or "").strip() or None
+    if kind == "audio":
+        raise ValueError("an audio file needs sheet music: use it as --recording "
+                         "(e.g. sheet2synth score.pdf --recording performance.mp3)")
+    if more and kind not in PAGE_KINDS:
+        raise ValueError("more files after the source are only for sheet pages (PDF or images), "
+                         f"not for a {kind if kind != 'unknown' else 'video'} source")
+    for m in more:
+        if source_kind(m) not in PAGE_KINDS:
+            raise ValueError(f"not a PDF or an image page: {m}")
+    if rec and kind not in SHEET_KINDS:
+        raise ValueError("--recording goes with sheet-music files (PDF, images, MusicXML, MIDI); "
+                         "a video is timed by its own audio")
+    if rec and source_kind(rec) in SHEET_KINDS:
+        raise ValueError(f"--recording must be a YouTube link, a video or an audio file, not {rec}")
+    files = [args.source] + more
+    if kind in SHEET_KINDS:
+        for p in files:
+            if not os.path.isfile(p):
+                raise FileNotFoundError(f"sheet file not found: {p}")
+    return kind, files, rec
+
+
+def run(args, log=print, progress=None, cancel=None):
+    """Full conversion. Returns the song.json dict."""
+    prog, check = _hooks(progress, cancel)
+    kind, files, rec = _inputs(args)
     out = os.path.abspath(args.out)
     work = os.path.join(out, "work")
     cdir = os.path.join(work, "chunks")
-    os.makedirs(cdir, exist_ok=True)
+    os.makedirs(work if kind in ("musicxml", "midi") else cdir, exist_ok=True)
     t_start = time.time()
+    if kind in SHEET_KINDS:
+        return _run_sheet(args, kind, files, rec, out, work, cdir, log, prog, check, t_start)
 
-    vpath, apath = fetch(args.source, work, args.audio, log)
+    prog("download", 0.0)
+    vpath, apath, title = fetch(args.source, work, log, prog, check)
+    title = args.title or title
 
+    prog("frames", 0.0)
     segments, layout = video.extract(vpath, args.staves, args.step, args.start, args.end,
-                                     args.keep_color, log)
+                                     args.keep_color, log,
+                                     progress=lambda f: prog("frames", f), check=check)
     if not segments:
         raise SystemExit("No grand staff found in the video. Try --staves 1 or check the video.")
     chunks = video.make_chunks(segments, layout)
@@ -61,12 +280,39 @@ def run(args, log=print):
 
     # 1. which chunks already start with a clef?
     for i, ch in enumerate(chunks):
-        scores = [prefix.detect_clef(ch["img"], top, S)[1] for top in layout.tops]
+        vis = ch.get("visible") or [True] * len(layout.tops)   # a staff cut off by the frame edge
+        scores = [prefix.detect_clef(ch["img"], top, S)[1] for top, v in zip(layout.tops, vis) if v]
         ch["has_clef"] = min(scores) >= CLEF_TH
         ch["path"] = os.path.join(cdir, f"chunk_{i + 1:04d}.png")
-        cv2.imwrite(ch["path"], ch["img"])
+        video.imwrite(ch["path"], ch["img"])
     log(f"systems: {len(chunks)} ({sum(c['has_clef'] for c in chunks)} with clef)")
+    _thumb(vpath, chunks, os.path.join(work, "thumb.jpg"))
 
+    r = _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check)
+    good, notes, meta, beats = r["good"], r["notes"], r["meta"], r["beats"]
+    fifths, time_sig, clefs = r["fifths"], r["time_sig"], r["clefs"]
+    if args.bpm:
+        bpm = int(round(args.bpm))
+    else:
+        scrolling = any(float(sg.col_time.max() - sg.col_time.min()) > 3 * args.step
+                        for sg in segments)
+        bpm = (score.estimate_bpm_scroll(segments, sum(beats)) if scrolling else None) \
+            or score.estimate_bpm(good, beats)
+    anchors = sorted({(round(meta[mi]["start"], 4), round(float(good[m["chunk"]]["t"]), 3))
+                      for mi, m in enumerate(meta)
+                      if mi == 0 or meta[mi - 1]["chunk"] != m["chunk"]})
+    info = {"bpm": bpm, "key_fifths": fifths, "time": time_sig, "measures": len(meta),
+            "notes": len(notes), "systems": len(chunks), "failed_systems": r["bad"]}
+    return _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, anchors,
+                   lambda p: score.write_musicxml(good, p, args.staves, fifths, time_sig, clefs,
+                                                  args.expand_repeats),
+                   apath, info, log, prog, check, t_start)
+
+
+def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
+    """OMR the chunk images (pass 1: those with their own clef; pass 2: the
+    others with clef/key/time drawn in front) and stitch their bars."""
+    S = video.CANON_S
     fifths = prefix.parse_key(args.key) if args.key else None
     time_sig = parse_time_sig(args.time)
     clefs = (args.clefs.split(",") if args.clefs else ["treble", "bass"] + ["bass"] * 8)[:args.staves]
@@ -74,9 +320,13 @@ def run(args, log=print):
     # 2. OMR pass 1: chunks that carry their own clef/key
     odir = os.path.join(work, "omr")
     first = [c for c in chunks if c["has_clef"]]
-    res = omr.run([c["path"] for c in first], odir, log) if first else {}
+    rest = [c for c in chunks if not c["has_clef"]]
+    n_all = max(1, len(chunks))
+    prog("omr", 0.0)
+    res = omr.run([c["path"] for c in first], odir, log, check=check,
+                  progress=lambda d, n: prog("omr", d / n_all)) if first else {}
     for c in first:
-        c["data"] = score.read_chunk(res.get(c["path"]) or [], args.staves)
+        c["data"] = _read(c, res, args.staves)
         if c["data"]:
             if fifths is None and c["data"]["fifths"] is not None:
                 fifths = c["data"]["fifths"]
@@ -84,7 +334,6 @@ def run(args, log=print):
                 time_sig = c["data"]["time"]
 
     # 3. OMR pass 2: chunks without clef get clef + key + time drawn in
-    rest = [c for c in chunks if not c["has_clef"]]
     if rest:
         if fifths is None:
             log("key unknown: assuming C major (use --key, e.g. --key Eb)")
@@ -95,15 +344,17 @@ def run(args, log=print):
                 lc = c["data"]["clefs_last"]
                 last_clefs = [lc[k] or last_clefs[k] for k in range(args.staves)]
             if not c["has_clef"]:
-                pre = prefix.build_prefix(layout.h, layout.tops, S, last_clefs, fifths,
-                                          time_sig)
+                vis = c.get("visible") or [True] * len(layout.tops)
+                pre = prefix.build_prefix(layout.h, [x for x, v in zip(layout.tops, vis) if v], S,
+                                          [x for x, v in zip(last_clefs, vis) if v], fifths, time_sig)
                 img = np.hstack([pre, c["img"]])
                 c["path"] = c["path"].replace(".png", "_p.png")
-                cv2.imwrite(c["path"], img)
+                video.imwrite(c["path"], img)
                 c["clefs"] = list(last_clefs)
-        res = omr.run([c["path"] for c in rest], odir, log)
+        res = omr.run([c["path"] for c in rest], odir, log, check=check,
+                      progress=lambda d, n: prog("omr", (len(first) + d) / n_all))
         for c in rest:
-            c["data"] = score.read_chunk(res.get(c["path"]) or [], args.staves)
+            c["data"] = _read(c, res, args.staves)
 
     good = [c for c in chunks if c.get("data")]
     bad = len(chunks) - len(good)
@@ -112,50 +363,425 @@ def run(args, log=print):
     if not good:
         raise SystemExit("OMR produced nothing.")
 
-    # 4. stitch + outputs
-    notes, meta, beats = score.stitch(good, time_sig, args.expand_repeats)
-    if args.bpm:
-        bpm = int(round(args.bpm))
-    else:
-        scrolling = any(float(sg.col_time.max() - sg.col_time.min()) > 3 * args.step
-                        for sg in segments)
-        bpm = (score.estimate_bpm_scroll(segments, sum(beats)) if scrolling else None) \
-            or score.estimate_bpm(good, beats)
+    # 4. stitch + notation outputs (grid timing)
+    read_ts = time_sig is not None
+    if not read_ts:
+        time_sig = score.infer_time_sig(good)
+        if time_sig:
+            log(f"time signature not read: {time_sig[0]}/{time_sig[1]} from the bar lengths "
+                "(use --time to set it)")
+    notes, meta, beats = score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
+    bpm_read = next((c["data"]["bpm"] for c in good if c["data"].get("bpm")), None)
+    return {"good": good, "bad": bad, "notes": notes, "meta": meta, "beats": beats,
+            "fifths": fifths, "time_sig": time_sig, "clefs": clefs, "bpm_read": bpm_read}
+
+
+def _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, anchors,
+            write_score, apath, info, log, prog, check, t_start, tempos=None, extra=None):
+    """Notation outputs on the grid (quantized MIDI, score.musicxml, guitar),
+    work/score_notes.json, then the audio alignment and synthesia.mid."""
     score.apply_swing(notes, args.swing)
-    mid = os.path.join(out, "synthesia.mid")
-    score.write_midi(notes, mid, bpm, time_sig)
+    score.write_midi(notes, os.path.join(out, "synthesia_quantized.mid"), bpm, time_sig,
+                     tempos=tempos)
     try:
-        score.write_musicxml(good, os.path.join(out, "score.musicxml"), args.staves, fifths,
-                             time_sig, clefs, args.expand_repeats)
+        write_score(os.path.join(out, "score.musicxml"))
     except Exception as e:  # never block the MIDI on notation export
         log(f"musicxml export skipped: {e}")
     if not args.no_guitar:
         guitar.write_guitar(notes, meta, os.path.join(out, "guitar"), bpm, time_sig,
                             flats=(fifths or 0) <= 0)
-    if args.audio and apath:
-        from . import audio
-        audio.transcribe(apath, os.path.join(out, "synthesia_from_audio.mid"),
-                         split=args.split, log=log)
+    sn = {"schema": 1, "title": title, "source": args.source, "bpm": bpm,
+          "key_fifths": fifths, "time": list(time_sig) if time_sig else None,
+          "split": args.split, "notes": notes,
+          "measures": [{"start": m["start"], "len": m["len"], "chunk": m["chunk"],
+                        "nominal": m.get("nominal")} for m in meta],
+          "anchors": anchors, "source_kind": kind}
+    if tempos:
+        sn["tempos"] = [list(t) for t in tempos]
+    sn.update(extra or {})
+    with open(os.path.join(work, "score_notes.json"), "w") as f:
+        json.dump(sn, f)
+    prog("omr", 1.0)
+
+    info = dict(info, source_kind=kind, **{k: sn[k] for k in ("pages",) if k in sn})
+    song = _align_and_write(out, sn, apath, None if args.no_align else "auto", log, prog,
+                            check, created=None, info=info, t_start=t_start)
+    return song
+
+
+# ---------------------------------------------------------------- sheet files
+def _run_sheet(args, kind, files, rec, out, work, cdir, log, prog, check, t_start):
+    """PDF / images (OMR), MusicXML or MIDI, timed by --recording if given."""
+    prog("download", 0.0)
+    apath = fetch_recording(rec, work, log, prog, check) if rec else None
+    prog("download", 1.0)
+    extra = {}
+    if rec:
+        extra["recording"] = rec if source_kind(rec) == "youtube" or not os.path.exists(rec) \
+            else os.path.abspath(rec)
+    if len(files) > 1:
+        extra["more"] = [os.path.abspath(p) for p in files[1:]]
+    if args.no_align and apath:
+        log("--no-align: the recording is kept but not used for timing")
+    if kind in PAGE_KINDS:
+        return _run_pages(args, kind, files, out, work, cdir, apath, extra, log, prog, check, t_start)
+    return _run_score_file(args, kind, files[0], out, work, apath, extra, log, prog, check, t_start)
+
+
+def _sheet_bpm(args_bpm, score_bpm, default=DEFAULT_BPM):
+    """Grid tempo of a sheet file: --bpm, else the score's own tempo, else the default."""
+    if args_bpm:
+        return int(round(args_bpm)), "--bpm"
+    if score_bpm:
+        return int(round(score_bpm)), "the score's tempo mark"
+    return default, "default: the score has no tempo mark (set one with --bpm)"
+
+
+def _run_pages(args, kind, files, out, work, cdir, apath, extra, log, prog, check, t_start):
+    prog("frames", 0.0)
+    n_pages = sheets.count_pages(files)
+    chunks, pi = [], -1
+    for pi, src in enumerate(sheets.iter_pages(files, check)):
+        check()
+        pg = sheets.prepare_page(src, args.staves)
+        if pi == 0:
+            try:
+                video.imwrite(os.path.join(work, "thumb.jpg"), sheets.page_thumbnail(pg.img),
+                              [cv2.IMWRITE_JPEG_QUALITY, 85])
+            except Exception:  # noqa: BLE001
+                pass
+        crops = pg.crops()
+        geo = (f"interline {pg.interline:.1f} px, scaled x{pg.scale:.2f}" if pg.interline
+               else "no staff size found") + (f", skew {pg.angle:+.2f} deg" if pg.angle else "")
+        if not crops:   # Audiveris looks for the systems itself
+            crops = [pg.img]
+            log(f"{src.label}: " + (f"{len(pg.staves)} staves but no {args.staves}-staff systems"
+                                    if pg.staves else "no staves found")
+                + f" ({geo}); the whole page goes to the OMR")
+        else:
+            left = len(pg.staves) - sum(len(s) for s in pg.systems)
+            log(f"{src.label}: {len(crops)} systems ({geo})"
+                + (f", {left} staves outside a system skipped" if left > 0 else ""))
+        for crop in crops:
+            path = os.path.join(cdir, f"chunk_{len(chunks) + 1:04d}.png")
+            video.imwrite(path, crop)
+            chunks.append({"img": None, "t": 0.0, "page": pi + 1, "has_clef": True, "path": path})
+        prog("frames", (pi + 1) / max(1, n_pages))
+    if not chunks:
+        raise ValueError("the sheet files have no pages")
+    n_pages = max(n_pages, pi + 1)
+    log(f"pages: {n_pages}, systems: {len(chunks)}")
+
+    r = _omr_and_stitch(chunks, None, args, work, cdir, log, prog, check)
+    good, notes, meta = r["good"], r["notes"], r["meta"]
+    fifths, time_sig, clefs = r["fifths"], r["time_sig"], r["clefs"]
+    bpm, how = _sheet_bpm(args.bpm, r["bpm_read"])
+    log(f"tempo: {bpm} bpm ({how})")
+    title = args.title or os.path.splitext(os.path.basename(files[0]))[0]
+    extra = dict(extra, pages=n_pages)
     info = {"bpm": bpm, "key_fifths": fifths, "time": time_sig, "measures": len(meta),
-            "notes": len(notes), "systems": len(chunks), "failed_systems": bad,
-            "seconds": round(time.time() - t_start)}
-    with open(os.path.join(work, "info.json"), "w") as f:
-        json.dump(info, f, indent=1)
+            "notes": len(notes), "systems": len(chunks), "failed_systems": r["bad"]}
+    return _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, [],
+                   lambda p: score.write_musicxml(good, p, args.staves, fifths, time_sig, clefs,
+                                                  args.expand_repeats),
+                   apath, info, log, prog, check, t_start, extra=extra)
+
+
+def _run_score_file(args, kind, path, out, work, apath, extra, log, prog, check, t_start):
+    """MusicXML / MIDI: the notes are read, not recognized (no OMR)."""
+    prog("frames", 1.0)
+    prog("omr", 0.0, "reading the score")
+    name = os.path.basename(path)
+    if kind == "musicxml":
+        d = sheets.read_musicxml(path, args.split, args.expand_repeats, log)
+    else:
+        d = sheets.read_midi(path, args.split, parse_time_sig(args.time))
+        if args.expand_repeats:
+            log("--expand-repeats: a MIDI file has no repeat signs; played as written")
+    check()
+    notes, meta = d["notes"], d["measures"]
+    if not notes:
+        raise ValueError(f"no notes in {name}")
+    fifths = prefix.parse_key(args.key) if args.key else d["key_fifths"]
+    time_sig = tuple(d["time"]) if d["time"] else parse_time_sig(args.time)
+    title = args.title or d.get("title") or os.path.splitext(name)[0]
+    log(f"{name}: {len(notes)} notes, {len(meta)} measures, key {fifths}, time "
+        f"{'%d/%d' % time_sig if time_sig else '?'}; hands: {d['hands']}")
+    tempos = d["tempos"]
+    if args.bpm:
+        bpm, how = _sheet_bpm(args.bpm, None)
+        tempos = None
+    elif kind == "midi":
+        bpm, how = int(round(d["bpm"])), "the MIDI file's tempo"
+    else:
+        bpm, how = _sheet_bpm(None, tempos[0][1] if tempos else None)
+    if tempos and len(tempos) > 1:
+        how += f", {len(tempos)} tempo changes kept in synthesia_quantized.mid"
+    log(f"tempo: {bpm} bpm ({how})")
+    if kind == "midi":   # the unaligned synthesia.mid: the input itself, with hand tracks
+        sheets.write_hands_midi(d, os.path.join(work, HANDS_MIDI))
+        write_score = lambda p: sheets.midi_to_musicxml(  # noqa: E731
+            os.path.join(out, "synthesia_quantized.mid"), p, fifths)
+    else:
+        write_score = lambda p: sheets.copy_musicxml(path, p)  # noqa: E731
+    info = {"bpm": bpm, "key_fifths": fifths, "time": time_sig, "measures": len(meta),
+            "notes": len(notes), "systems": 0, "failed_systems": 0}
+    return _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, [],
+                   write_score, apath, info, log, prog, check, t_start,
+                   tempos=tempos if tempos and len(tempos) > 1 else None, extra=extra)
+
+
+def _read(c, res, n_staves):
+    """OMR result of a chunk; a system cut off by the frame edge was read as one
+    staff, which goes in its own place (bass only -> left hand)."""
+    vis = c.get("visible")
+    data = score.read_chunk(res.get(c["path"]) or [], sum(vis) if vis else n_staves)
+    if data and vis:
+        for m in data["measures"]:
+            it = iter(m["staves"])
+            m["staves"] = [next(it, None) if v else None for v in vis]
+        for k in ("clefs_first", "clefs_last"):
+            it = iter(data[k])
+            data[k] = [next(it, None) if v else None for v in vis]
+    return data
+
+
+def realign(out_dir, log=print, progress=None, cancel=None):
+    """Re-run transcription (if not cached) + alignment + outputs from
+    work/score_notes.json, skipping download and OMR. Returns song.json."""
+    prog, check = _hooks(progress, cancel)
+    out = os.path.abspath(out_dir)
+    work = os.path.join(out, "work")
+    if not os.path.isfile(os.path.join(work, "score_notes.json")):
+        raise FileNotFoundError(f"not a Sheet2Synth song folder (no work/score_notes.json): {out}")
+    with open(os.path.join(work, "score_notes.json")) as f:
+        sn = json.load(f)
+    aud = [p for p in glob.glob(os.path.join(glob.escape(work), "audio.*"))  # "[Score]" titles
+           if not p.endswith((".part", ".ytdl"))]
+    if not aud:
+        raise RuntimeError(f"no audio in {work}")
+    old = {}
+    try:
+        with open(os.path.join(out, "song.json"), encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(work, "info.json")) as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        info = {}
+    return _align_and_write(out, sn, aud[0], "auto", log, prog, check,
+                            created=old.get("created"), info=info, t_start=time.time())
+
+
+def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_start):
+    from . import align, audio
+    work = os.path.join(out, "work")
+    notes, meta = sn["notes"], sn["measures"]
+    time_sig = tuple(sn["time"]) if sn.get("time") else None
+    mid = os.path.join(out, "synthesia.mid")
+    quant = os.path.join(out, "synthesia_quantized.mid")
+    if not os.path.exists(quant):
+        score.write_midi(notes, quant, sn["bpm"], time_sig, tempos=sn.get("tempos"))
+    res = tr = None
+    if mode and apath:
+        try:
+            cache = os.path.join(work, "transcription.npz")
+            prog("transcribe", 0.0)
+            if os.path.exists(cache):
+                tr = audio.load_cached(cache)
+                log(f"transcription: cached ({len(tr['notes'])} notes)")
+            else:
+                tr = audio.transcribe(apath, log, progress=lambda f: prog("transcribe", f),
+                                      check=check)
+                audio.save(tr, cache)
+            audio.write_midi(tr, os.path.join(work, "transcription.mid"))
+            prog("align", 0.0)
+            if sn.get("anchors"):
+                res = align.align(notes, meta, tr, sn.get("anchors"), sn.get("split", 60), log, check)
+            else:  # a sheet file: no display times to anchor on
+                res = _align_free(notes, meta, tr, sn.get("split", 60), log, check)
+        except (Cancelled, KeyboardInterrupt):
+            raise
+        except Exception as e:
+            log(f"alignment skipped ({type(e).__name__}: {e}); writing the grid MIDI")
+            res = None
+    elif mode:
+        log("no audio: synthesia.mid = the MIDI file with hand tracks (its own timing)"
+            if os.path.isfile(os.path.join(work, HANDS_MIDI)) else "no audio: writing the grid MIDI")
+
+    prog("write", 0.0)
+    stats = None
+    if res:
+        grid = align.write_midi(res, mid, meta, time_sig)
+        back = align.midi_notes(mid)
+        err = align.placement_error(res["notes"], back)
+        log(f"tempo map: {len(grid['tempos'])} beats, max placement error {err * 1000:.2f} ms")
+        # vs the piano part of the transcription (after the intro, sheet pitches)
+        pitches = {x["pitch"] for x in res["notes"]}
+        # (a sheet file has no display times: its intro ends where the MIDI starts)
+        t_ref = res["t_cut"] if sn.get("anchors") else max(res["t_cut"], res["offset"] - 0.5)
+        ref = [(a, p) for a, _, p, _ in tr["notes"] if a >= t_ref and p in pitches]
+        f = align.onset_f1([(x[0] + res["offset"], x[2]) for x in back], ref)
+        stats = dict(res["stats"], onset_f1_50ms=f["f1"],
+                     median_abs_err_ms=f["median_abs_err_ms"], p95_abs_err_ms=f["p95_abs_err_ms"],
+                     max_placement_err_ms=round(err * 1000, 3))
+        with open(os.path.join(work, "align_report.json"), "w") as fh:
+            json.dump({"stats": stats, **res["report"]}, fh, indent=1)
+        tempos = np.array(grid["tempos"], float)
+        bpm = int(round(60e6 / np.median(tempos))) if len(tempos) else sn["bpm"]
+        n_out = len(back)
+    else:
+        # a MIDI source keeps its own timing; everything else the notation grid
+        hands = os.path.join(work, HANDS_MIDI)
+        shutil.copyfile(hands if os.path.isfile(hands) else quant, mid)
+        bpm, n_out = sn["bpm"], len(notes)
+        grid = {"lead_bars": 0}
+    prog("write", 0.6, final=True)
+
+    import mido
+    song = {
+        "schema": 1, "title": sn.get("title") or os.path.basename(out),
+        "source": sn.get("source"),
+        "source_kind": sn.get("source_kind") or source_kind(sn.get("source") or ""),
+        "created": created or datetime.datetime.now().isoformat(timespec="seconds"),
+        "duration": round(float(mido.MidiFile(mid).length), 2), "bpm": bpm,
+        "key_fifths": sn.get("key_fifths"), "time": list(time_sig) if time_sig else None,
+        "measures": len(meta), "notes": n_out, "aligned": bool(res), "align": stats,
+        "first_bar": 1 - grid.get("lead_bars", 0),  # sheet bar number of MIDI bar 1
+        "audio_offset": round(res["offset"], 4) if res else None,
+        "audio": _rel(out, apath), "thumbnail": _rel(out, os.path.join(work, "thumb.jpg")),
+        "files": {k: v for k, v in (("midi", "synthesia.mid"), ("player", "player.html"),
+                                    ("score", "score.musicxml"), ("tab", "guitar_tab.txt"))
+                  if os.path.exists(os.path.join(out, v)) or k == "player"},
+    }
+    for k in ("recording", "more", "pages"):   # sheet-file conversions
+        if sn.get(k):
+            song[k] = sn[k]
+    info = dict(info, aligned=bool(res), align=stats,
+                seconds=round(time.time() - t_start))
+    with open(os.path.join(work, "info.json"), "w") as fh:
+        json.dump(info, fh, indent=1)
+    with open(os.path.join(out, "song.json"), "w", encoding="utf-8") as fh:
+        json.dump(song, fh, indent=1, ensure_ascii=False)
+    try:
+        from . import player
+        player.write_player(out)
+    except Exception as e:  # B's module may not exist yet
+        log(f"player.html skipped: {type(e).__name__}: {e}")
+    if not os.path.exists(os.path.join(out, "player.html")):
+        song["files"].pop("player", None)
+        with open(os.path.join(out, "song.json"), "w", encoding="utf-8") as fh:
+            json.dump(song, fh, indent=1, ensure_ascii=False)
+    prog("done", 1.0, final=True)
     log(f"done: {mid}")
-    return info
+    return song
+
+
+def _pace_anchors(res, meta):
+    """Pseudo display times from an alignment: each bar at the time it was
+    found, shifted to start at 0 (so align's intro cut, min(time) - 1 s, cuts
+    nothing). align renders the score at this pace as it does at a video's."""
+    b = np.array([m["start"] for m in meta], float)
+    t = np.maximum.accumulate(np.asarray(res["warp"](b), float))
+    t -= t.min()
+    return [(float(x), round(float(y), 3)) for x, y in zip(b, t)]
+
+
+def _align_free(notes, meta, tr, split, log, check, passes=4):
+    """Alignment without display times (sheet files). Pass 1 renders the score
+    at one nominal tempo (its DTW follows 0.5-2x of it, and its free start skips
+    a spoken / silent intro); further passes render it at the pace the last
+    pass found, which reaches tempo changes a single nominal tempo can't
+    (Hugo's Nocturne: 87% -> 92% matched; the video's display times give 95%).
+    The pass matching the most sheet notes wins; it stops after two passes
+    without a gain."""
+    from . import align
+    lines = []
+    best = cur = align.align(notes, meta, tr, [], split, lines.append, check)
+    best_lines, first, misses, done = lines, best["stats"]["matched"], 0, 0
+    for _ in range(passes):
+        check()
+        anchors = _pace_anchors(cur, meta)
+        if len(anchors) < 3 or anchors[-1][1] < 5:
+            break
+        lines = []
+        try:
+            r = align.align(notes, meta, tr, anchors, split, lines.append, check)
+        except (Cancelled, KeyboardInterrupt):
+            raise
+        except Exception as e:  # noqa: BLE001  (keep the result we have)
+            log(f"align: pace pass skipped ({type(e).__name__}: {e})")
+            break
+        done += 1
+        if (r["stats"]["matched"], -r["stats"]["dtw_cost"]) > \
+                (best["stats"]["matched"], -best["stats"]["dtw_cost"]):
+            best, best_lines, misses = r, lines, 0
+        else:
+            misses += 1
+            if misses >= 2:
+                break
+        cur = r
+    for ln in best_lines:
+        log(ln)
+    n = best["stats"]["score_notes"]
+    log(f"align: no display times (sheet file): {done} pace pass(es), matched "
+        f"{first} -> {best['stats']['matched']} of {n} sheet notes")
+    best["stats"]["pace_passes"] = done
+    return best
+
+
+def _rel(out, path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        rel = os.path.relpath(path, out)
+    except ValueError:  # other drive
+        return None
+    return None if rel.startswith("..") else rel.replace(os.sep, "/")
+
+
+def _thumb(vpath, chunks, path, width=640):
+    """A representative sheet frame from the video (fallback: a system image)."""
+    try:
+        img = video.grab_frame(vpath, chunks[len(chunks) // 3]["t"] + 0.5) if chunks else None
+        if img is None and chunks:
+            img = chunks[0]["img"]
+        if img is None:
+            return
+        h, w = img.shape[:2]
+        img = cv2.resize(img, (width, max(1, int(round(h * width / w)))),
+                         interpolation=cv2.INTER_AREA)
+        video.imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    except Exception:
+        pass
 
 
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="sheet2synth",
-        description="YouTube sheet-music video -> Synthesia MIDI + guitar tab")
-    ap.add_argument("source", help="YouTube URL or local video file")
+        description="Sheet music -> Synthesia MIDI + guitar tab. Source: a YouTube link or "
+                    "video of sheet music, or a sheet-music file: PDF, page image(s), "
+                    "MusicXML or MIDI (with --recording to take a performance's timing). "
+                    "`sheet2synth realign <out dir>` re-runs only the audio alignment.")
+    ap.add_argument("source", help="YouTube URL, video file, PDF, page image, "
+                                   "MusicXML (.musicxml/.xml/.mxl) or MIDI (.mid) file")
+    ap.add_argument("more", nargs="*", metavar="page",
+                    help="more sheet pages (PDF or image files) after the first, in order")
+    ap.add_argument("--recording", metavar="URL_OR_FILE",
+                    help="a performance of the sheet music (YouTube link, video or audio file: "
+                         + " ".join(AUDIO_EXTS) + "): the MIDI takes its timing, "
+                         "loudness and pedal")
     ap.add_argument("-o", "--out", default="sheet2synth_out")
-    ap.add_argument("--key", help="key if the video cuts off the key signature, e.g. Eb, F#m, -3")
-    ap.add_argument("--time", help="time signature, e.g. 4/4")
+    ap.add_argument("--title", help="song title (default: the video title or file name)")
+    ap.add_argument("--key", type=_key_arg, help="key if the video cuts off the key signature, e.g. Eb, F#m, -3")
+    ap.add_argument("--time", type=_time_arg, help="time signature, e.g. 4/4")
     ap.add_argument("--clefs", help="clefs per staff, e.g. treble,bass")
     ap.add_argument("--staves", type=int, default=2, help="staves per system (piano = 2)")
-    ap.add_argument("--bpm", type=float, help="tempo (default: estimated from page turns)")
+    ap.add_argument("--bpm", type=float,
+                    help="tempo of the grid MIDI (default: estimated from a video; a sheet "
+                         f"file's tempo mark, else {DEFAULT_BPM})")
     ap.add_argument("--swing", type=float, default=0.0, help="swing eighths, e.g. 0.62")
     ap.add_argument("--step", type=float, default=0.5, help="seconds between sampled frames")
     ap.add_argument("--start", type=float, default=0.0, help="start time (s)")
@@ -163,9 +789,12 @@ def build_parser():
     ap.add_argument("--expand-repeats", action="store_true")
     ap.add_argument("--keep-color", action="store_true", help="don't remove coloured cursors")
     ap.add_argument("--no-guitar", action="store_true")
-    ap.add_argument("--audio", action="store_true",
-                    help="also transcribe the audio (needs piano_transcription_inference)")
-    ap.add_argument("--split", type=int, default=60, help="hand split note for --audio (60 = C4)")
+    ap.add_argument("--no-align", action="store_true",
+                    help="don't align to the audio: synthesia.mid = grid timing (old behaviour)")
+    ap.add_argument("--audio", action="store_true", help=argparse.SUPPRESS)  # now always on
+    ap.add_argument("--split", type=int, default=60,
+                    help="hand split (60 = C4) for extra notes heard in the audio and for "
+                         "MusicXML/MIDI notes not on a hand's staff or track")
     return ap
 
 
@@ -179,7 +808,38 @@ def main(argv=None):
             return
         gui.main()
         return
-    run(build_parser().parse_args(argv))
+    if argv[0] == "realign" and len(argv) == 2:
+        _cli(lambda: realign(argv[1]))
+        return
+    # intermixed: pages may also follow options ("a.png -o out b.png")
+    args = build_parser().parse_intermixed_args(argv)
+    out = os.path.abspath(args.out)
+    made = not os.path.exists(out)
+    try:
+        _cli(lambda: run(args))
+    except BaseException:
+        # failed or interrupted: remove the half-made folder this run created
+        if made and os.path.isdir(out) and not os.path.isfile(os.path.join(out, "synthesia.mid")):
+            shutil.rmtree(out, ignore_errors=True)
+        raise
+
+
+def _cli(fn):
+    """Run fn for the command line: a one-line message and exit code 1 instead
+    of a traceback (SHEET2SYNTH_DEBUG=1 shows the traceback)."""
+    try:
+        return fn()
+    except KeyboardInterrupt:
+        raise SystemExit("\ninterrupted") from None
+    except Exception as e:  # noqa: BLE001
+        if os.environ.get("SHEET2SYNTH_DEBUG"):
+            raise
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip() or type(e).__name__
+        msg = re.sub(r"^ERROR:\s*", "", msg)
+        if "is not a valid URL" in msg:
+            msg = "not a video file or a link: " + re.sub(
+                r"^\[\w+\]\s*", "", msg.split(" is not a valid URL")[0])
+        raise SystemExit(f"error: {msg}") from None
 
 
 if __name__ == "__main__":

@@ -3,4 +3,16 @@ opencv-python>=4.8
 Pillow>=10
 music21>=9.1
 mido>=1.3
+pypdfium2>=4.20        # PDF sheet music (pdfium; Apache-2.0 / BSD-3-Clause)
 yt-dlp>=2024.1.1
+yt-dlp-ejs>=0.8        # YouTube JS challenges (uses Node if installed)
+# audio alignment (CPU torch: pip install torch --index-url https://download.pytorch.org/whl/cpu)
+torch>=2.2
+piano_transcription_inference==0.0.6
+audioread>=3.0
+av>=12
+# desktop app
+pywebview>=6.2
+send2trash>=1.8
+# development
+pytest>=8

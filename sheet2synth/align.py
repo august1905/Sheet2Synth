@@ -1,0 +1,974 @@
+"""Score-informed alignment: the sheet decides WHICH notes, the audio decides
+WHEN, HOW LONG and HOW LOUD.
+
+score notes (beats, from OMR)  +  transcription (seconds, from the audio)
+  1. frame DTW of onset-weighted chroma/pitch features (score rendered at a
+     nominal tempo), local tempo limited to 0.5-2x, penalised gaps for
+     score-only / audio-only stretches, free start/end in the audio (intros,
+     outros); the video's own timing (chunk display times) bands the search
+  3. note matching per pitch (order preserving) around a monotone beat->time
+     warp, twice (DTW warp, then warp from the matched notes)
+  4. the sheet decides every note: unmatched sheet notes are timed from their
+     chord, the model's onset activation or the warp; audio-only notes are
+     ignored (reported only); only OMR-missed 8va/8vb runs move by octaves
+  5. the MIDI starts one beat (or the pickup) before the first note; song.json
+     "audio_offset" = audio seconds at MIDI time 0
+  6. a tempo map with one set_tempo per beat so bars line up, notes at their
+     exact audio times (ticks_per_beat 960)
+"""
+import numpy as np
+import mido
+
+TPB = 960
+DMAX = 1.5      # longest MIDI beat (s): keeps tick rounding < 0.8 ms
+NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+
+def note_name(p):
+    return f"{NAMES[p % 12]}{p // 12 - 1}"
+
+
+# ---------------------------------------------------------------- warps
+def _pav(y, w, blocks=False):
+    """Weighted isotonic (non-decreasing) regression; with blocks=True also
+    returns the pooled block sizes."""
+    vals, wts, cnt = [], [], []
+    for yi, wi in zip(y, w):
+        vals.append(float(yi)), wts.append(float(wi)), cnt.append(1)
+        while len(vals) > 1 and vals[-2] > vals[-1]:
+            v2, w2, c2 = vals.pop(), wts.pop(), cnt.pop()
+            v1, w1, c1 = vals.pop(), wts.pop(), cnt.pop()
+            vals.append((v1 * w1 + v2 * w2) / (w1 + w2)), wts.append(w1 + w2), cnt.append(c1 + c2)
+    return (np.array(vals), np.array(cnt)) if blocks else np.repeat(vals, cnt)
+
+
+class Warp:
+    """Monotone beat -> seconds map through (beat, time, weight) points."""
+
+    def __init__(self, beats, times, weights=None):
+        b, t = np.asarray(beats, float), np.asarray(times, float)
+        w = np.ones(len(b)) if weights is None else np.asarray(weights, float)
+        o = np.argsort(b, kind="stable")
+        b, t, w = b[o], t[o], w[o]
+        ub, inv = np.unique(np.round(b, 4), return_inverse=True)  # one point per beat: median
+        tt = np.array([np.median(t[inv == k]) for k in range(len(ub))])
+        ww = np.array([w[inv == k].sum() for k in range(len(ub))])
+        fit = _pav(tt, ww)
+        for _ in range(2):  # drop outliers, refit
+            res = np.abs(tt - fit)
+            keep = res <= 3 * np.median(res) + 0.12
+            if keep.all() or keep.sum() < 2:
+                break
+            ub, tt, ww = ub[keep], tt[keep], ww[keep]
+            fit = _pav(tt, ww)
+        # one knot per pooled block (at its mean beat): strictly increasing,
+        # no flat stretches where notes would collapse onto one time
+        vals, cnt = _pav(tt, ww, blocks=True)
+        idx = np.repeat(np.arange(len(cnt)), cnt)
+        self.b = np.array([np.average(ub[idx == k], weights=ww[idx == k]) for k in range(len(cnt))])
+        self.t = vals
+        self.s0, self.s1 = self._slope(slice(0, 16)), self._slope(slice(-16, None))
+
+    def _slope(self, sl):
+        db, dt = np.diff(self.b[sl]), np.diff(self.t[sl])
+        ok = db > 0.2
+        s = np.median(dt[ok] / db[ok]) if ok.any() else 0.5
+        return float(np.clip(s, 0.12, 2.0))
+
+    def __call__(self, x):
+        x = np.asarray(x, float)
+        if len(self.b) == 1:
+            return self.t[0] + (x - self.b[0]) * 0.5
+        y = np.interp(x, self.b, self.t)
+        y = np.where(x < self.b[0], self.t[0] + (x - self.b[0]) * self.s0, y)
+        return np.where(x > self.b[-1], self.t[-1] + (x - self.b[-1]) * self.s1, y)
+
+    def inverse(self, t):
+        t = np.asarray(t, float)
+        y = np.interp(t, self.t, self.b)
+        y = np.where(t < self.t[0], self.b[0] + (t - self.t[0]) / self.s0, y)
+        return np.where(t > self.t[-1], self.b[-1] + (t - self.t[-1]) / self.s1, y)
+
+
+# ---------------------------------------------------------------- DTW
+def _roll(starts, durs, pitches, hop, n):
+    """Onset-weighted chroma (+ lighter pitch) feature per frame, unit norm.
+    A small constant dimension makes silence comparable to silence."""
+    F = np.zeros((n, 101), np.float32)
+    F[:, 100] = 0.15
+    f0 = np.round(np.asarray(starts) / hop).astype(int)
+    nd = np.clip(np.round(np.asarray(durs) / hop).astype(int), 1, int(1.0 / hop))
+    for f, d, p in zip(f0, nd, pitches):
+        if not 0 <= f < n:
+            continue
+        pc, pi = 88 + p % 12, int(np.clip(p - 21, 0, 87))
+        for k, wt in enumerate((1.0, 0.6, 0.3)):
+            if f + k < n:
+                F[f + k, pc] += wt
+                F[f + k, pi] += 0.5 * wt
+        F[f:f + d, pc] += 0.15
+    return F / np.linalg.norm(F, axis=1, keepdims=True)
+
+
+def dtw(Fs, Fa, lo=None, hi=None, pen=0.5):
+    """Subsequence DTW (free start/end along the audio axis), cosine cost.
+    Steps (1,1), (2,1), (1,2) keep the local tempo within 0.5-2x of nominal;
+    vertical/horizontal steps cost `pen` extra (score-only / audio-only
+    stretches). Row i may only use audio frames lo[i]:hi[i].
+    Returns path [(i, j)] and mean cell cost."""
+    n, m = len(Fs), len(Fa)
+    lo = np.zeros(n, int) if lo is None else lo
+    hi = np.full(n, m) if hi is None else hi
+    INF = 1e12
+    D1, D2 = np.full(m + 2, INF), np.full(m + 2, INF)  # rows i-1, i-2 (index j + 2)
+    ptrs = []
+    for i in range(n):
+        a, b = int(lo[i]), int(hi[i])
+        c = 1.0 - Fa[a:b] @ Fs[i]
+        J = np.arange(a, b) + 2
+        if i == 0:
+            E, P = c.astype(float), np.zeros(b - a, np.int8)
+        else:
+            cand = np.stack([D1[J - 1], D2[J - 1], D1[J - 2], D1[J] + pen])
+            P = np.argmin(cand, 0).astype(np.int8)
+            E = c + cand[P, np.arange(b - a)]
+        W = np.cumsum(c + pen)
+        D = W + np.minimum.accumulate(E - W)
+        P[D < E - 1e-9] = 4
+        D2, D1 = D1, np.full(m + 2, INF)
+        D1[a + 2:b + 2] = D
+        ptrs.append(P)
+    i, j = n - 1, int(np.argmin(D1[2:]))
+    path = []
+    while True:
+        path.append((i, j))
+        p = ptrs[i][j - lo[i]]
+        if p == 4:
+            j -= 1
+            continue
+        if i == 0:
+            break
+        i, j = (i - 1, j - 1) if p == 0 else (i - 2, j - 1) if p == 1 else             (i - 1, j - 2) if p == 2 else (i - 1, j)
+    path.reverse()
+    cost = float(np.mean([1.0 - Fa[j] @ Fs[i] for i, j in path]))
+    return path, cost
+
+
+def _band(anchors, beats, hop, m, lag):
+    """Audio frame window per score frame from the video's own timing (chunk
+    display times + lag); None without usable anchors."""
+    if not anchors or len(anchors) < 2:
+        return None
+    ab, at = np.array(anchors, float).T
+    o = np.argsort(ab, kind="stable")
+    ab, at = ab[o], _pav(at[o], np.ones(len(o)))
+    if at[-1] - at[0] < 5:
+        return None
+    gaps = np.diff(np.unique(at))
+    W = max(12.0, 1.5 * float(np.median(gaps)) if len(gaps) else 12.0)
+    e = np.interp(beats, ab, at) + lag
+    lo = np.maximum.accumulate(np.clip(((e - W) / hop).astype(int), 0, m - 1))
+    hi = np.maximum.accumulate(np.clip(((e + W) / hop).astype(int), 1, m))
+    hi = np.maximum(hi, lo + 3)
+    return lo, np.minimum(hi, m)
+
+
+def coarse_warp(sb, sd, sp, tn, anchors=None, log=print, check=None):
+    """Frame DTW of the score (rendered at a nominal tempo) against the
+    transcription. Returns (Warp at the score's onset beats, stats)."""
+    on = np.array([x[0] for x in tn])
+    span_a = max(1.0, on.max() - on.min())
+    b0 = sb.min()
+    span_b = max(1.0, (sb + sd).max() - b0)
+    hop = max(0.05, span_a / 4000)
+    m = int(on.max() / hop) + 40
+    Fa = _roll(on, [x[1] - x[0] for x in tn], [x[2] for x in tn], hop, m)
+    spb = span_a / span_b
+    for it in range(2):  # nominal tempo, then the tempo the first path shows
+        n = int(span_b * spb / hop) + 2
+        Fs = _roll((sb - b0) * spb, np.minimum(sd * spb, 1.0), sp, hop, n)
+        path, cost = dtw(Fs, Fa)
+        if check:
+            check()
+        ii, jj = np.array(path).T
+        k = (ii > 0.05 * n) & (ii < 0.95 * n)
+        slope = np.polyfit(ii[k], jj[k], 1)[0] if k.sum() > 10 else 1.0
+        if it or abs(slope - 1) <= 0.15:
+            break
+        spb *= slope
+    banded = False
+    if anchors and len(anchors) >= 2:
+        ab, at = np.array(sorted(anchors), float).T
+        lag = float(np.median([j * hop - np.interp(b0 + i * hop / spb, ab, at)
+                               for i, j in path[::5]]))
+        band = _band(anchors, b0 + np.arange(n) * hop / spb, hop, m, lag)
+        if band:
+            p2, c2 = dtw(Fs, Fa, *band)
+            if c2 <= cost + 0.02:
+                path, cost, banded = p2, c2, True
+            log(f"align: video lag {lag:+.1f} s, band {'used' if banded else 'ignored'}")
+    log(f"align: frame DTW {len(Fs)}x{m} @ {hop * 1000:.0f} ms, {60 / spb:.0f} bpm nominal, "
+        f"mean cost {cost:.2f}{', video band' if banded else ''}")
+    T = lambda b: (np.asarray(b, float) - b0) * spb   # score beat -> rendered seconds
+    # a piece whose tempo changes more than 2x (Ballade: Largo, then Presto) can't
+    # follow one nominal tempo: render the score at the video's own pace too (the
+    # systems' display times) and keep whichever path fits the audio better
+    pace, paced = _video_pace(anchors), False
+    if pace is not None:
+        ts = pace(sb)
+        n2 = int((float(pace((sb + sd).max())) - ts.min()) / hop) + 2
+        Fs2 = _roll(ts - ts.min(), np.minimum(pace(sb + sd) - ts, 1.0), sp, hop, n2)
+        p2, c2 = dtw(Fs2, Fa)
+        log(f"align: video-paced DTW mean cost {c2:.2f}" + (" (used)" if c2 < cost - 0.005 else ""))
+        if c2 < cost - 0.005:
+            t_min = ts.min()
+            path, cost, T, paced = p2, c2, (lambda b: pace(b) - t_min), True
+    # warp points at score frames holding onsets
+    ii, jj = np.array(path).T
+    pts = []
+    order = np.argsort(ii, kind="stable")
+    ii, jj = ii[order], jj[order]
+    for ub in np.unique(sb):
+        f = int(round(float(T(ub)) / hop))
+        a, b = np.searchsorted(ii, f), np.searchsorted(ii, f, side="right")
+        if b > a:
+            pts.append((ub, float(np.mean(jj[a:b])) * hop))
+    return Warp(*zip(*pts)), {"dtw_cost": round(cost, 3), "video_band": banded,
+                              "video_pace": paced}
+
+
+def _video_pace(anchors):
+    """Score beat -> seconds at the pace the video shows the systems (one knot
+    per distinct display time: the systems of one page share it); None
+    without at least 3 distinct times over 5 s."""
+    if not anchors or len(anchors) < 3:
+        return None
+    ab, at = np.array(sorted(anchors), float).T
+    at = _pav(at, np.ones(len(at)))
+    kb, kt = [], []
+    for b, t in zip(ab, at):
+        if not kt or t > kt[-1] + 0.5:
+            kb.append(b)
+            kt.append(t)
+    if len(kb) < 3 or kt[-1] - kt[0] < 5:
+        return None
+    kb, kt = np.array(kb), np.array(kt)
+    slope = float(np.median(np.diff(kt) / np.maximum(np.diff(kb), 1e-6)))
+
+    def pace(b):
+        b = np.asarray(b, float)
+        y = np.interp(b, kb, kt)
+        y = np.where(b < kb[0], kt[0] + (b - kb[0]) * slope, y)
+        return np.where(b > kb[-1], kt[-1] + (b - kb[-1]) * slope, y)
+    return pace
+
+
+# ---------------------------------------------------------------- matching
+def _match_sorted(e, a, win, gap=0.6):
+    """Order-preserving matching of expected times e to audio onsets a (both
+    sorted); pairs farther than win never match. Returns [(k, l)]."""
+    ns, na = len(e), len(a)
+    if not ns or not na:
+        return []
+    ptr = np.zeros((ns + 1, na + 1), np.int8)
+    W = gap * np.arange(na + 1)
+    prev = W.copy()
+    ptr[0, 1:] = 2
+    for k in range(1, ns + 1):
+        d = np.abs(a - e[k - 1])
+        diag = prev[:-1] + np.where(d <= win, d / win, 1e9)
+        up = prev[1:] + gap
+        E = np.empty(na + 1)
+        E[0] = prev[0] + gap
+        E[1:] = np.minimum(diag, up)
+        P = np.ones(na + 1, np.int8)
+        P[1:] = np.where(diag <= up, 0, 1)
+        D = W + np.minimum.accumulate(E - W)
+        P[D < E - 1e-9] = 2
+        ptr[k], prev = P, D
+    k, l, out = ns, na, []
+    while k > 0 and l >= 0:
+        p = ptr[k, l]
+        if p == 2:
+            l -= 1
+        elif p == 1:
+            k -= 1
+        else:
+            out.append((k - 1, l - 1))
+            k, l = k - 1, l - 1
+    return out[::-1]
+
+
+def match_notes(sb, sp, warp, on, ap, win):
+    """sb/sp: score beats/pitches; on/ap: audio onsets/pitches.
+    Returns dict score_idx -> audio_idx."""
+    e = warp(sb)
+    res = {}
+    for p in np.intersect1d(sp, ap):
+        si = np.where(sp == p)[0]
+        si = si[np.argsort(e[si], kind="stable")]
+        ai = np.where(ap == p)[0]
+        ai = ai[np.argsort(on[ai], kind="stable")]
+        for k, l in _match_sorted(e[si], on[ai], win):
+            res[int(si[k])] = int(ai[l])
+    return res
+
+
+# ---------------------------------------------------------------- main
+def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
+    """notes: score notes {start, dur, pitch, hand, measure} (beats);
+    meta: measures {start, len}; tr: transcription {"notes": [(on, off, pitch,
+    vel)], "pedal": [(on, off)], "rolls": {...} or None}; anchors: [(beat,
+    video_time)] (chunk display times).
+
+    The sheet decides every note: the result has exactly the score's notes
+    (pitches and hands; OMR-missed 8va/8vb runs and single misreads take the
+    played pitch), except that an unheard note continuing the same pitch exactly
+    where it ends is merged into it as a held note (a tie the OMR missed). The
+    audio gives onsets, releases, velocities and the pedal. Times in the
+    result are MIDI times = audio time - offset (MIDI starts one beat, or the
+    pickup, before the first note). Returns {"notes", "pedal", "warp",
+    "offset", "report", "stats"}."""
+    check = check or (lambda: None)
+    n_sheet = len(notes)
+    uniq = {}  # OMR double voices: one key can't be struck twice at once
+    for n in notes:
+        key = (round(n["start"], 4), n["pitch"], n["hand"])
+        if key not in uniq or n["dur"] > uniq[key]["dur"]:
+            uniq[key] = n
+    notes = sorted(uniq.values(), key=lambda n: (n["start"], n["pitch"]))
+    sb = np.array([n["start"] for n in notes], float)
+    sd = np.array([n["dur"] for n in notes], float)
+    sp = np.array([n["pitch"] for n in notes], int)
+    hands = [n["hand"] for n in notes]
+    if not len(notes) or not tr["notes"]:
+        raise ValueError("nothing to align")
+    # the piano part of the transcription: after the sheet first appears
+    # (no channel intro), only at pitches the sheet has (+ octaves for 8va)
+    t_cut = min(t for _, t in anchors) - 1.0 if anchors else -1e9
+    allp = sorted(tr["notes"])
+    rep_a = [x for x in allp if x[0] < t_cut]
+    tn = [x for x in allp if x[0] >= t_cut]
+    sheet_p = set(sp.tolist())
+    near_p = {p + s for p in sheet_p for s in (0, 1, -1, 2, -2, 12, -12, 24, -24)}
+    rep_a += [x for x in tn if x[2] not in near_p]
+    tn = [x for x in tn if x[2] in near_p]
+    if not tn:
+        raise ValueError("no piano notes in the audio")
+    on = np.array([x[0] for x in tn], float)
+    ap = np.array([x[2] for x in tn], int)
+
+    # 1-2. frame DTW -> coarse beat->time warp (sheet pitches only)
+    exact = [x for x in tn if x[2] in sheet_p]
+    warp, dstats = coarse_warp(sb, sd, sp, exact, anchors, log, check)
+    check()
+
+    # 3. note matching per pitch (a transcription note only matches a sheet
+    # note of the same pitch), refining the warp from the matches
+    m = match_notes(sb, sp, warp, on, ap, 0.35)
+    for win in (0.2, 0.15):
+        if len(m) >= 2:
+            ks = list(m)
+            warp = Warp(sb[ks], on[[m[k] for k in ks]])
+        m = match_notes(sb, sp, warp, on, ap, win)
+    check()
+    e = warp(sb)
+
+    # 4. OMR-missed 8va / 8vb: >= 4 consecutive notes of one hand, none heard
+    # at the written pitch, all heard exactly 1-2 octaves away
+    used = set(m.values())
+    shift, octs = {}, []
+    for s in (12, -12, 24, -24):
+        cand = {}
+        for k in range(len(notes)):
+            if k in m or k in shift:
+                continue
+            ok = [int(l) for l in np.where((ap == sp[k] + s) & (np.abs(on - e[k]) <= 0.12))[0]
+                  if l not in used]
+            if ok:
+                cand[k] = min(ok, key=lambda l: abs(on[l] - e[k]))
+        for h in ("R", "L"):
+            seq = sorted((k for k in range(len(notes)) if hands[k] == h),
+                         key=lambda k: (sb[k], sp[k]))
+            run = []
+            for k in seq + [None]:
+                if k is not None and k in cand and cand[k] not in used and all(cand[k] != cand[r] for r in run):
+                    run.append(k)
+                    continue
+                if len(run) >= 4:
+                    for r in run:
+                        shift[r], m[r] = s, cand[r]
+                        used.add(cand[r])
+                    octs.append({"hand": h, "shift": s, "notes": len(run),
+                                 "from": _where(meta, min(sb[run])),
+                                 "to": _where(meta, max(sb[run]))})
+                run = [k] if k is not None and k in cand else []
+
+    # 4a. OMR beat-position slips (voices read one after the other: Gymnopedie's
+    # chords 2 beats late in 5-beat bars): a sheet note not heard near where the
+    # sheet puts it, while its exact pitch is played, unexplained, inside the
+    # same bar, is that note. Nearest first; nothing is added.
+    # A chord whose other notes were heard where the sheet puts it was read in
+    # the right place: its unheard notes stay with it (moving them onto a
+    # same-pitch note the performer adds elsewhere in the bar splits the chord -
+    # Sunny, Ballade). A slipped chord moves as one: its notes must land
+    # together, or none of them moves.
+    starts = np.array([x["start"] for x in meta], float)
+    ends = starts + np.array([x["len"] for x in meta], float)
+    group = {}
+    for k in range(len(notes)):
+        group.setdefault((round(float(sb[k]), 4), hands[k]), []).append(k)
+    heard_at = {g for g, ks in group.items() if any(k in m for k in ks)}
+    bar_cands = []
+    for k in range(len(notes)):
+        if k in m or (round(float(sb[k]), 4), hands[k]) in heard_at:
+            continue
+        mi = int(np.clip(np.searchsorted(starts, sb[k] + 1e-6) - 1, 0, len(meta) - 1))
+        t0, t1 = float(warp(starts[mi])) - 0.05, float(warp(ends[mi])) + 0.05
+        for l in np.where((ap == sp[k]) & (on >= t0) & (on < t1))[0]:
+            if int(l) not in used:
+                bar_cands.append((abs(on[l] - e[k]), k, int(l)))
+    in_bar = {}
+    for cost, k, l in sorted(bar_cands):
+        if k in in_bar or l in used:
+            continue
+        in_bar[k] = l
+        used.add(l)
+    for g, ks in group.items():
+        mv = [k for k in ks if k in in_bar]
+        if len(mv) >= 2 and np.ptp([on[in_bar[k]] for k in mv]) > 0.06:
+            for k in mv:  # the chord's notes didn't land together: no slip
+                used.discard(in_bar.pop(k))
+    m.update(in_bar)
+
+    # 4b. single-note OMR misreads (wrong accidental, a line off, octave): a sheet
+    # note not heard at its written pitch, while an otherwise unexplained note
+    # 1-2 semitones or an octave away is played at that very moment, is that
+    # note. It takes the played pitch, timing and length. Nothing is added: the
+    # MIDI still has exactly one note per sheet note.
+    mates0, at_beat = {}, {}
+    for k, l in m.items():
+        mates0.setdefault(round(float(sb[k]), 4), []).append(on[l])
+    for k in range(len(notes)):
+        at_beat.setdefault(round(float(sb[k]), 4), set()).add(int(sp[k]))
+    cands = []
+    for k in range(len(notes)):
+        if k in m:
+            continue
+        b = round(float(sb[k]), 4)
+        mt = mates0.get(b, [])
+        t = float(np.median(mt)) if mt else float(e[k])
+        win = 0.06 if mt else 0.1
+        for d in (1, -1, 2, -2, 12, -12):
+            if sp[k] + d in at_beat[b]:  # that pitch belongs to another sheet note
+                continue
+            for l in np.where((ap == sp[k] + d) & (np.abs(on - t) <= win))[0]:
+                if int(l) not in used:
+                    cost = abs(on[l] - t) + (0.01 * abs(d) if abs(d) < 12 else 0.03)
+                    cands.append((cost, k, int(l), d))
+    fix, rep_fix = {}, []
+    for cost, k, l, d in sorted(cands):
+        if k in m or l in used:
+            continue
+        m[k], fix[k] = l, d
+        used.add(l)
+        rep_fix.append({**_where(meta, sb[k]), "sheet": note_name(int(sp[k])),
+                        "played": note_name(int(sp[k] + d)), "hand": hands[k],
+                        "time": round(float(on[l]), 3)})
+
+    # 5. every sheet note gets a time: matched -> the audio; others -> the
+    # matched onset of their chord, an onset in the model's activation, or the warp
+    rolls = tr.get("rolls")
+    placed, mates = {}, {}
+    for k, l in m.items():
+        placed.setdefault(int(ap[l]), []).append(on[l])
+        mates.setdefault(round(float(sb[k]), 4), []).append(on[l])
+    out, rep_s, how = [], [], {"chord": 0, "onset": 0, "warp": 0}
+    for k, n in enumerate(notes):
+        p = int(sp[k] + shift.get(k, 0) + fix.get(k, 0))
+        nl = max(0.05, float(warp(sb[k] + sd[k]) - e[k]))  # warped notated length
+        if k in m:
+            a0, a1, _, v = tn[m[k]]
+            a1 = max(a1, a0 + 0.04)  # the played length (detached playing stays detached)
+            src = ("octave" if k in shift else "pitchfix" if k in fix
+                   else "moved" if k in in_bar else "match")
+            out.append({"on": a0, "off": a1, "pitch": p, "vel": v, "hand": n["hand"],
+                        "src": src, "beat": float(sb[k]), "nl": nl})
+            continue
+        mt = mates.get(round(float(sb[k]), 4), [])
+        guess = float(np.median(mt)) if mt else float(e[k])
+        pk = _onset_peak(rolls, p, guess, placed.get(p, []), 0.08 if mt else 0.12)
+        if mt and (max(mt) - min(mt) <= 0.05 or pk is None):
+            t0, src = guess, "chord"
+        elif pk is not None:
+            t0, src = pk, "onset"
+        else:
+            t0, src = guess, "warp"
+        while any(abs(t0 - x) < 0.03 for x in placed.get(p, [])):  # never re-strike at once
+            t0 += 0.03
+        how[src] += 1
+        placed.setdefault(p, []).append(t0)
+        out.append({"on": t0, "off": t0 + nl, "pitch": p, "vel": None, "hand": n["hand"],
+                    "src": src, "beat": float(sb[k]), "nl": nl})
+        rep_s.append({**_where(meta, sb[k]), "pitch": note_name(p), "hand": n["hand"],
+                      "time": round(t0, 3), "timed_by": src})
+
+    # unheard sheet notes: as long as the heard notes of the same chord and hand;
+    # otherwise the way this performer holds nearby notes (played length /
+    # notated length of heard notes in the same hand). Never longer than notated.
+    heard = [x for x in out if x["vel"] is not None]
+    ht = np.array([x["on"] for x in heard])
+    hr = np.array([(x["off"] - x["on"]) / x["nl"] for x in heard], float)
+    hh = np.array([x["hand"] for x in heard])
+    chord_len = {}
+    for x in heard:
+        chord_len.setdefault((round(x["beat"], 4), x["hand"]), []).append(x["off"] - x["on"])
+    for x in out:
+        if x["vel"] is not None:
+            continue
+        cl = chord_len.get((round(x["beat"], 4), x["hand"]))
+        if cl:
+            d = float(np.median(cl))
+        else:
+            sel = (np.abs(ht - x["on"]) < 3.0) & (hh == x["hand"]) if len(ht) else np.zeros(0, bool)
+            r = float(np.median(hr[sel])) if sel.sum() >= 3 else (float(np.median(hr)) if len(hr) else 0.6)
+            d = x["nl"] * float(np.clip(r, 0.1, 1.0))
+        x["off"] = x["on"] + float(np.clip(d, 0.04, x["nl"]))
+
+    # missed ties (the user's one exception to "one MIDI note per sheet note"): an
+    # unheard sheet note of the same pitch and hand that starts exactly where the
+    # previous such note ends on the sheet is that note held on - a tie Audiveris
+    # didn't export (often across a system break). Re-striking it would sound
+    # wrong, so it is merged into the held note: a heard note keeps its played
+    # release (which already covers the tie), an unheard one holds to the end.
+    ends, tied, rep_tie = {}, set(), []
+    for k in sorted(range(len(out)), key=lambda k: (sb[k], out[k]["pitch"])):
+        x, held = out[k], k
+        root = ends.get((x["hand"], x["pitch"], round(float(sb[k]), 3)))
+        if root is not None and x["vel"] is None:
+            if out[root]["vel"] is None:
+                out[root]["off"] = max(out[root]["off"], x["off"])
+            tied.add(k)
+            rep_tie.append({**_where(meta, sb[k]), "pitch": note_name(x["pitch"]),
+                            "hand": x["hand"]})
+            held = root   # a chain of ties keeps extending the first note
+        ends[(x["hand"], x["pitch"], round(float(sb[k] + sd[k]), 3))] = held
+    out = [x for k, x in enumerate(out) if k not in tied]
+
+    # velocities: damp outliers (backing track), unmatched from their neighbours
+    # (a little softer: the model didn't hear them at all)
+    ht = np.array([x["on"] for x in heard])
+    hv = np.array([x["vel"] for x in heard], float)
+    hh = np.array([x["hand"] for x in heard])
+    gmed = float(np.median(hv)) if len(hv) else 64.0
+    vel = []
+    for x in out:
+        sel = (np.abs(ht - x["on"]) < 2.0) & (hh == x["hand"]) if len(ht) else np.zeros(0, bool)
+        med = float(np.median(hv[sel])) if sel.sum() >= 3 else gmed
+        v = med - 8 if x["vel"] is None else float(np.clip(x["vel"], med - 25, med + 25))
+        vel.append(int(np.clip(round(v), 1, 127)))
+    for x, v in zip(out, vel):
+        x["vel"] = v
+
+    # chords that don't sound together (heard notes > 80 ms from their chord):
+    # rolled chords do this a little; a wrong match does it a lot
+    spread, n_chord = 0, 0
+    by_chord = {}
+    for x in out:
+        if x["src"] not in ("chord", "onset", "warp"):
+            by_chord.setdefault((round(x["beat"], 4), x["hand"]), []).append(x["on"])
+    for ts in by_chord.values():
+        if len(ts) >= 2:
+            med = float(np.median(ts))
+            n_chord += len(ts)
+            spread += sum(abs(t - med) > 0.08 for t in ts)
+
+    # timing far from the smooth warp (rubato beyond the beat), for the report
+    loc = lambda b: float(np.clip(warp(b + 0.5) - warp(b - 0.5), 0.1, 2.0))
+    rep_shift = []
+    for k, l in m.items():
+        sh = on[l] - e[k]
+        if abs(sh) > max(0.08, 0.3 * loc(sb[k])):
+            rep_shift.append({**_where(meta, sb[k]), "pitch": note_name(int(ap[l])),
+                              "shift_ms": round(sh * 1000), "time": round(float(on[l]), 3)})
+
+    # MIDI starts at the music: one beat (or the pickup) before the first note
+    first = min(x["on"] for x in out)
+    last = max(x["off"] for x in out)
+    t_m0 = float(warp(meta[0]["start"]))
+    beat0 = float(np.clip(warp(meta[0]["start"] + 1) - t_m0, 0.15, DMAX))
+    t0 = t_m0 if first - t_m0 >= 0.5 * beat0 else t_m0 - beat0
+    offset = max(0.0, min(t0, first - 0.05))
+    for x in out:
+        x["on"] -= offset
+        x["off"] -= offset
+    pedal = [(max(a, first) - offset, min(b, last + 3.0) - offset)
+             for a, b in tr.get("pedal") or [] if b > first and a < last]
+    warp = Warp(warp.b, warp.t - offset)
+    out.sort(key=lambda x: (x["on"], x["pitch"]))
+
+    rep_a += [x for l, x in enumerate(tn) if l not in used]
+    rep_a = [{"time": round(a, 3), "pitch": note_name(p), "vel": v,
+              "reason": "before the sheet appears" if a < t_cut else
+              "pitch not in the sheet" if p not in near_p else "no sheet note there"}
+             for a, _, p, v in sorted(rep_a)]
+    stats = {"score_notes": len(notes), "sheet_duplicates_merged": n_sheet - len(notes),
+             "matched": len(m),
+             "matched_pct": round(100.0 * len(m) / len(notes), 1),
+             "octave_shifts": len(octs), "octave_shifted_notes": len(shift),
+             "misreads_fixed": len(fix), "moved_in_bar": len(in_bar),
+             "ties_merged": len(tied),
+             "split_chord_pct": round(100.0 * spread / max(1, n_chord), 1),
+             "score_only": len(notes) - len(m), "score_only_by_chord": how["chord"],
+             "score_only_by_onset": how["onset"], "score_only_by_warp": how["warp"],
+             "audio_notes": len(allp), "audio_only_ignored": len(allp) - len(m),
+             "audio_offset": round(offset, 4), **dstats}
+    log(f"align: matched {len(m)}/{len(notes)} sheet notes ({len(shift)} in {len(octs)} "
+        f"octave runs); unmatched timed by chord {how['chord']}, onset {how['onset']}, "
+        f"warp {how['warp']}; {len(tied)} missed ties merged; "
+        f"{len(allp) - len(m)} audio notes ignored; "
+        f"MIDI starts at {offset:.2f} s of the audio")
+    return {"notes": out, "pedal": pedal, "warp": warp, "offset": offset, "t_cut": t_cut,
+            "stats": stats,
+            "report": {"score_only": rep_s, "octave_shifts": octs, "misreads_fixed": rep_fix,
+                       "ties_merged": rep_tie,
+                       "large_shifts": rep_shift,
+                       "audio_only": rep_a}}
+
+
+def _where(meta, b):
+    """{"measure", "beat"} (1-based) of a score position; measure 0 = before."""
+    starts = np.array([x["start"] for x in meta], float)
+    if b < starts[0] - 1e-6:
+        return {"measure": 0, "beat": round(float(b - starts[0]), 3)}
+    mi = int(np.clip(np.searchsorted(starts, b + 1e-6) - 1, 0, len(meta) - 1))
+    return {"measure": mi + 1, "beat": round(float(b - starts[mi]) + 1, 3)}
+
+
+def _onset_peak(rolls, p, t, placed, win, fps=100, th=0.05):
+    """Time of the strongest onset activation of pitch p within +-win of t,
+    ignoring onsets already used by another note of that pitch."""
+    if not rolls or "onset" not in rolls or not 21 <= p <= 108:
+        return None
+    R = rolls["onset"]
+    a, b = max(0, int((t - win) * fps)), min(len(R), int((t + win) * fps) + 1)
+    if b <= a:
+        return None
+    seg = R[a:b, p - 21].astype(float)
+    for x in placed:
+        f = int(round(x * fps)) - a
+        seg[max(0, f - 5):max(0, f + 6)] = 0
+    f = int(np.argmax(seg))
+    return (a + f) / fps if seg[f] >= th else None
+
+
+# ---------------------------------------------------------------- tempo map
+def build_grid(meta, warp, t_end, time_sig=None):
+    """MIDI beat grid: one point per score beat (plus lead-in / tail / inserted
+    beats where the audio has time the sheet doesn't), times from the warp.
+    A bar whose OMR length disagrees with how long it lasts in the audio
+    (wrong voice durations) becomes k regular bars; k > 1 only when the OMR
+    length says so too (a missed barline), so a long cadenza bar stays one bar.
+    Time the sheet doesn't have stays inside its bar (one MIDI bar per sheet
+    bar, plus lead-in and tail). A beat far shorter than the rest of its bar
+    (an OMR beat-position slip in the warp, not the performer) is evened out
+    inside the bar, so downbeats stay where the audio put them; a degenerate
+    downbeat borrows from the neighbouring beats. Returns times, ticks,
+    tempos and time signatures; times are re-derived from the integer
+    set_tempo values, so time <-> tick conversion is exact."""
+    den = time_sig[1] if time_sig else 4
+    L = _mode_len(meta)
+    bounds = np.array([x["start"] for x in meta] + [meta[-1]["start"] + meta[-1]["len"]])
+    TB = np.asarray(warp(bounds), float)
+    dm = np.diff(TB)
+    Ls = np.array([x.get("nominal") or L for x in meta], float)  # each section's meter
+    lens = np.array([x["len"] for x in meta], float)
+    reg = np.abs(lens - Ls) < 1e-3
+    spq_bar = dm / lens  # seconds per quarter of each bar
+    T, q, mlen, starts = [], [], [], []
+    for i, x in enumerate(meta):
+        starts.append(len(T))
+        Li = float(Ls[i])
+        near = spq_bar[max(0, i - 6):i + 7][reg[max(0, i - 6):i + 7]]
+        bar = Li * float(np.median(near if len(near) else spq_bar[reg] if reg.any() else spq_bar))
+        k = 0
+        if not reg[i] and Li.is_integer() and bar > 0:
+            ra, ro = dm[i] / bar, x["len"] / Li  # length in bars: audio vs OMR
+            kk = max(1, int(round(ra)))
+            if kk > 1 and abs(ra - kk) <= 0.3 and abs(ro - kk) <= 0.5:
+                k = kk  # k bars on both counts: the OMR missed a barline
+            elif abs(ra - 1) + 0.05 < abs(ra - ro) or _sig(x["len"], den, exact=True) is None:
+                k = 1   # one bar with wrong voice durations (a cadenza bar too), or
+                # a length no time signature can hold (4 1/6): bar lines would drift
+        if k:
+            nb = int(k * Li)
+            T += list(TB[i] + dm[i] * np.arange(nb) / nb)
+            q += [1.0] * nb
+            mlen += [Li] * k
+        else:
+            bs = x["start"] + np.arange(int(np.ceil(x["len"] - 1e-6)))
+            T += list(np.asarray(warp(bs), float))
+            q += list(np.diff(np.append(bs, x["start"] + x["len"])))
+            mlen.append(x["len"])
+    T, q = np.array(T + [TB[-1]]), np.array(q)
+    # lead-in: anything before 0 is squeezed into [0, T[k]]
+    if T[0] < 0.02:
+        k = int(np.argmax(T > 0.05 * (np.arange(len(T)) + 1)))
+        T[:k + 1] = np.linspace(0, T[k], k + 1)
+    for k in range(1, len(T)):
+        T[k] = max(T[k], T[k - 1] + 0.02 * q[k - 1])
+    for a, b in zip(starts, starts[1:] + [len(q)]):
+        _even_out(T, q, a, b)
+    spq = np.diff(T) / q  # a degenerate downbeat: borrow from the neighbour beats too
+    for i in np.where(spq < 0.5 * np.array([np.median(spq[max(0, k - 8):k + 9])
+                                            for k in range(len(spq))]))[0]:
+        a, b = max(0, i - 4), min(len(q), i + 5)
+        _even_out(T, q, a, b, float(np.median(np.diff(T[max(0, i - 8):i + 10]) / q[max(0, i - 8):i + 9])))
+    # where the warp itself collapsed (a badly read stretch: whole bars in a few
+    # ms, 2467 BPM in the Ballade's coda), spread the beats over a wider window
+    # (time first from the stretched beats nearby, where the warp put it)
+    med0 = float(np.median(np.diff(T) / q))
+    floor = 0.45 * med0
+    for donor in (1.5 * med0, 2 * floor):
+        for i in range(len(q)):
+            for h in (4, 8, 16, 32, 64, 128, 256):
+                if (T[i + 1] - T[i]) / q[i] >= 0.99 * floor:
+                    break
+                a, b = max(0, i - h), min(len(q), i + h + 1)
+                _even_out(T, q, a, b, donor, floor)
+    spq = np.diff(T) / q  # seconds per quarter
+    med = np.array([np.median(spq[max(0, k - 8):k + 9]) for k in range(len(spq))])
+    ivs, bars = [], []  # (seconds, ticks) per MIDI beat; bar lengths in quarters
+    lead_bars = 0       # MIDI bars before sheet bar 1 (song.json "first_bar" = 1 - this)
+    lead = T[0]
+    if lead > 0:
+        d0 = float(np.clip(med[0], 0.15, DMAX))
+        n0 = max(1, int(round(lead / d0)), int(np.ceil(lead / DMAX)))
+        L0 = meta[0]["len"]
+        full = int(n0 // L0)
+        ivs += [(lead / n0, TPB)] * n0
+        bars += [(x, 0.0) for x in ([n0 - full * L0] if n0 - full * L0 else []) + [L0] * full]
+        lead_bars = len(bars)
+    # score bars; an interval much longer than the local beat is time the
+    # sheet doesn't have (repeat, fermata, ad lib): it gets extra beats
+    k = 0
+    for ml in mlen:
+        qq, add = 0.0, 0.0
+        while k < len(q) and qq + 1e-6 < ml:
+            d = T[k + 1] - T[k]
+            n = 1
+            if d / q[k] > max(2.5 * med[k], DMAX):
+                n = max(int(np.ceil(d / (q[k] * DMAX))), int(round(d / (q[k] * med[k]))))
+            ivs += [(d / n, int(round(TPB * q[k])))] * n
+            qq += q[k]
+            add += (n - 1) * q[k]
+            k += 1
+        bars.append((ml, add))
+    # tail: keep the last tempo until every event has ended (a final chord
+    # held past the last barline lengthens the last bar, like a fermata)
+    t_last = sum(d for d, _ in ivs)  # (the lead-in is in ivs)
+    d_last = float(np.clip(spq[-1], 0.15, DMAX))
+    extra = 0
+    while t_last < t_end - 0.01:
+        ivs.append((d_last, TPB))
+        t_last += d_last
+        extra += 1
+    bars[-1] = (bars[-1][0], bars[-1][1] + extra)
+    # inserted time stays inside its bar: MIDI bar n is sheet bar n (+ lead-in)
+    split = [ml + add for ml, add in bars]
+    # integer tempos and exact times
+    ticks, times, tempos = [0], [0.0], []
+    for d, tk in ivs:
+        tempo = max(1, int(round(d * 1e6 * TPB / tk)))
+        tempos.append(tempo)
+        ticks.append(ticks[-1] + tk)
+        times.append(times[-1] + tempo * tk / TPB / 1e6)
+    sigs, tick, last = [], 0, None
+    for qq in split:
+        sig = _sig(qq, den)
+        if sig != last:
+            sigs.append((tick, sig))
+            last = sig
+        tick += int(round(qq * TPB))
+    return {"times": np.array(times), "ticks": np.array(ticks), "tempos": tempos, "sigs": sigs,
+            "lead_bars": lead_bars}
+
+
+def _even_out(T, q, a, b, ref=None, lo=None):
+    """Beats a..b-1 (times T[a..b], T[a] and T[b] stay): lift beats shorter than
+    lo (default: half of ref, default ref: their median), taking the time from
+    the beats longer than ref (in place)."""
+    if b - a < 2:
+        return
+    qq = q[a:b]
+    s = np.diff(T[a:b + 1]) / qq
+    ref = float(np.median(s)) if ref is None else ref
+    lo = 0.6 * ref if lo is None else lo
+    short = s < lo
+    ex = np.maximum(0.0, s - ref) * qq
+    need = float(((lo - s[short]) * qq[short]).sum())
+    if need <= 1e-9 or ex.sum() <= 1e-9:
+        return
+    take = min(need, float(ex.sum()))
+    s = s.copy()
+    s[short] += (lo - s[short]) * (take / need)
+    s -= ex / qq * (take / ex.sum())
+    T[a + 1:b] = T[a] + np.cumsum(s * qq)[:-1]
+
+
+def _mode_len(meta):
+    vals, cnt = np.unique([round(x["len"], 3) for x in meta], return_counts=True)
+    return float(vals[np.argmax(cnt)])
+
+
+def _sig(quarters, den, exact=False):
+    for d in (den, 4, 8, 16):
+        num = quarters * d / 4
+        if abs(num - round(num)) < 1e-6 and round(num) >= 1:
+            return int(round(num)), d
+    return None if exact else (max(1, int(round(quarters))), 4)
+
+
+def time_to_tick(grid, t):
+    T, K = grid["times"], grid["ticks"]
+    t = np.asarray(t, float)
+    k = np.clip(np.searchsorted(T, t, side="right") - 1, 0, len(T) - 2)
+    return np.round(K[k] + (t - T[k]) / (T[k + 1] - T[k]) * (K[k + 1] - K[k])).astype(np.int64)
+
+
+def tick_to_time(grid, tick):
+    T, K = grid["times"], grid["ticks"]
+    tick = np.asarray(tick, float)
+    k = np.clip(np.searchsorted(K, tick, side="right") - 1, 0, len(K) - 2)
+    return T[k] + (tick - K[k]) / (K[k + 1] - K[k]) * (T[k + 1] - T[k])
+
+
+# ---------------------------------------------------------------- writing
+def write_midi(res, path, meta, time_sig=None, program=0):
+    """Expressive MIDI: tempo map (one set_tempo per beat), notes at their
+    real times, velocities, CC64 on both hands. Returns the grid."""
+    notes, pedal = res["notes"], res["pedal"]
+    t_end = max([x["off"] for x in notes] + [b for _, b in pedal] + [0.0])
+    grid = build_grid(meta, res["warp"], t_end, time_sig)
+    mf = mido.MidiFile(ticks_per_beat=TPB)
+    t0 = mido.MidiTrack()
+    mf.tracks.append(t0)
+    ev = [(0, 0, mido.MetaMessage("track_name", name="Tempo"))]
+    ev += [(tk, 1, mido.MetaMessage("time_signature", numerator=a, denominator=b))
+           for tk, (a, b) in grid["sigs"]]
+    ev += [(int(tk), 2, mido.MetaMessage("set_tempo", tempo=tp))
+           for tk, tp in zip(grid["ticks"][:-1], grid["tempos"])]
+    _append(t0, ev)
+    ped = [(int(a), int(b)) for a, b in zip(time_to_tick(grid, [p[0] for p in pedal]),
+                                            time_to_tick(grid, [p[1] for p in pedal]))]
+    for ch, (hand, name) in enumerate((("R", "Right Hand"), ("L", "Left Hand"))):
+        tr = mido.MidiTrack()
+        mf.tracks.append(tr)
+        ev = [(0, 0, mido.MetaMessage("track_name", name=name)),
+              (0, 1, mido.Message("program_change", program=program, channel=ch))]
+        for a, b in ped:
+            if b > a:
+                ev += [(a, 3, mido.Message("control_change", control=64, value=127, channel=ch)),
+                       (b, 2, mido.Message("control_change", control=64, value=0, channel=ch))]
+        mine = [x for x in notes if x["hand"] == hand]
+        ons = time_to_tick(grid, [x["on"] for x in mine])
+        offs = time_to_tick(grid, [x["off"] for x in mine])
+        for p, items in _by_pitch(mine, ons, offs).items():
+            for a, b, v in items:
+                ev += [(a, 4, mido.Message("note_on", note=p, velocity=v, channel=ch)),
+                       (b, 1, mido.Message("note_off", note=p, velocity=0, channel=ch))]
+        _append(tr, ev)
+    mf.save(path)
+    return grid
+
+
+def _by_pitch(notes, ons, offs):
+    """Per pitch: drop same-tick duplicates (keep louder), cut a note where the
+    next strike of that key begins, never shorter than one tick."""
+    d = {}
+    for x, a, b in zip(notes, ons, offs):
+        d.setdefault(int(np.clip(x["pitch"], 0, 127)), []).append(
+            [int(a), int(b), int(np.clip(x["vel"], 1, 127))])
+    out = {}
+    for p, items in d.items():
+        items.sort()
+        keep = []
+        for it in items:
+            if keep and it[0] == keep[-1][0]:
+                keep[-1] = [it[0], max(it[1], keep[-1][1]), max(it[2], keep[-1][2])]
+            else:
+                keep.append(it)
+        for i, it in enumerate(keep):
+            nxt = keep[i + 1][0] if i + 1 < len(keep) else None
+            end = it[1] if nxt is None else min(it[1], nxt)
+            it[1] = max(end, it[0] + 1)
+        out[p] = [tuple(x) for x in keep]
+    return out
+
+
+def _append(track, ev):
+    ev.sort(key=lambda e: (e[0], e[1]))
+    last = 0
+    for tick, _, msg in ev:
+        track.append(msg.copy(time=int(tick - last)))
+        last = tick
+    track.append(mido.MetaMessage("end_of_track", time=0))
+
+
+# ---------------------------------------------------------------- metrics
+def midi_notes(path):
+    """[(onset s, offset s, pitch, velocity, channel)] from a MIDI file."""
+    mf = mido.MidiFile(path)
+    t, act, out = 0.0, {}, []
+    for msg in mf:  # merged tracks, msg.time in seconds through the tempo map
+        t += msg.time
+        if msg.type == "note_on" and msg.velocity > 0:
+            act.setdefault((msg.channel, msg.note), []).append((t, msg.velocity))
+        elif msg.type in ("note_off", "note_on"):
+            q = act.get((msg.channel, msg.note))
+            if q:
+                a, v = q.pop(0)
+                out.append((a, t, msg.note, v, msg.channel))
+    return sorted(out)
+
+
+def placement_error(notes, back):
+    """Largest |written onset - aligned onset| (s), per hand channel + pitch."""
+    by = {}
+    for a, _, p, _, ch in back:
+        by.setdefault((ch, p), []).append(a)
+    by = {k: np.array(sorted(v)) for k, v in by.items()}
+    worst = 0.0
+    for x in notes:
+        arr = by.get((0 if x["hand"] == "R" else 1, x["pitch"]))
+        if arr is None:
+            return float("inf")
+        worst = max(worst, float(np.min(np.abs(arr - x["on"]))))
+    return worst
+
+
+def onset_f1(est, ref, tol=0.05):
+    """Onset-only note F1 (same pitch, |dt| <= tol). est/ref: [(onset, pitch)]."""
+    by = {}
+    for t, p in ref:
+        by.setdefault(p, [[], []])[1].append(t)
+    for t, p in est:
+        by.setdefault(p, [[], []])[0].append(t)
+    hit, errs = 0, []
+    for e, r in by.values():
+        e, r = sorted(e), sorted(r)
+        i = j = 0
+        while i < len(e) and j < len(r):
+            if abs(e[i] - r[j]) <= tol:
+                errs.append(abs(e[i] - r[j]))
+                hit, i, j = hit + 1, i + 1, j + 1
+            elif e[i] < r[j]:
+                i += 1
+            else:
+                j += 1
+    pr = hit / max(1, len(est))
+    rc = hit / max(1, len(ref))
+    f1 = 2 * pr * rc / max(1e-9, pr + rc)
+    return {"f1": round(f1, 4), "precision": round(pr, 4), "recall": round(rc, 4),
+            "median_abs_err_ms": round(float(np.median(errs)) * 1000, 2) if errs else None,
+            "p95_abs_err_ms": round(float(np.percentile(errs, 95)) * 1000, 2) if errs else None}

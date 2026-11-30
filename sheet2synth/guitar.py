@@ -227,16 +227,25 @@ def write_guitar(notes, meta, out_prefix, bpm, time_sig, flats=True):
     return chord_list
 
 
+_bar_sig = sc.bar_sig
+
+
 def _write_guitar_xml(mel, meta, chord_list, path, time_sig):
     from music21 import articulations, clef, harmony, meter, note, stream, tablature
+    # an explicit signature wherever the bar length changes: without one music21
+    # guesses per bar (minutes for odd OMR bar lengths: Hugo nocturne 46-190 s)
+    # and odd OMR bars would be "overfull"
     p = stream.Part()
     p.partName = "Guitar"
+    prev_sig = None
     for mi, m in enumerate(meta):
         mm = stream.Measure(number=mi + 1)
         if mi == 0:
             mm.insert(0, clef.Treble8vbClef())
-            if time_sig:
-                mm.insert(0, meter.TimeSignature(f"{time_sig[0]}/{time_sig[1]}"))
+        sig = _bar_sig(m["len"], time_sig)
+        if sig != prev_sig:
+            mm.insert(0, meter.TimeSignature(f"{sig[0]}/{sig[1]}"))
+            prev_sig = sig
         for t, nm in chord_list:
             if m["start"] - 1e-6 <= t < m["start"] + m["len"] - 1e-6:
                 try:
@@ -246,14 +255,19 @@ def _write_guitar_xml(mel, meta, chord_list, path, time_sig):
                 except Exception:
                     pass
         last_end = 0.0
-        for n in [x for x in mel if x["measure"] == mi]:
-            off = n["start"] - m["start"]
+        bar = [x for x in mel if x["measure"] == mi]
+        offs = [round((x["start"] - m["start"]) * 24) / 24 for x in bar] + [m["len"]]
+        for j, n in enumerate(bar):
+            off = offs[j]
             dur = max(0.125, min(n["dur"], m["len"] - off))
-            q = round(dur * 8) / 8 or 0.125
+            # an eighth grid, but never into the next note or the next bar
+            q = min(round(dur * 8) / 8 or 0.125, offs[j + 1] - off, m["len"] - off)
+            if q <= 1e-6:
+                continue
             nn = note.Note(n["gpitch"], quarterLength=q)
             nn.articulations.append(articulations.StringIndication(6 - n["string"]))
             nn.articulations.append(articulations.FretIndication(n["fret"]))
-            mm.insert(round(off * 24) / 24, nn)
+            mm.insert(off, nn)
             last_end = max(last_end, off + q)
         p.append(mm)
     try:

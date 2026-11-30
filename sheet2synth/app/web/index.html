@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Sheet2Synth</title>
+<script>
+/* Catch every front-end error from the very first script on: kept in
+   window.__s2sErrors and sent to Python (printed + %APPDATA%\Sheet2Synth\app.log). */
+(function () {
+  var errs = window.__s2sErrors = [];
+  function send(kind, msg) {
+    var line = kind + ': ' + msg;
+    errs.push(line);
+    try { if (window.pywebview && pywebview.api && pywebview.api.client_error) pywebview.api.client_error(line); } catch (e) {}
+  }
+  window.addEventListener('error', function (e) {
+    var t = e.target;
+    if (t && t !== window && (t.src || t.href)) return send('resource', (t.src || t.href));
+    send('error', (e.message || e) + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : ''));
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason; send('promise', r && (r.stack || r.message) || String(r));
+  });
+  var ce = console.error;
+  console.error = function () {
+    try { send('console', [].map.call(arguments, function (a) { return a && a.stack || String(a); }).join(' ')); } catch (e) {}
+    return ce.apply(console, arguments);
+  };
+  window.addEventListener('pywebviewready', function () {  // flush errors raised before the bridge
+    errs.forEach(function (l) { try { pywebview.api.client_error(l + ' (before bridge)'); } catch (e) {} });
+  });
+})();
+</script>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body class="booting">
+<!-- animated aurora / gradient-mesh background -->
+<div class="aurora" aria-hidden="true">
+  <div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div>
+  <div class="grid-floor"></div>
+  <div class="spot"></div>
+  <div class="grain"></div>
+</div>
+
+<header class="chrome pywebview-drag-region" id="chrome">
+  <div class="brand pywebview-drag-region">
+    <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
+      <defs>
+        <linearGradient id="lg-logo" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#22d3ee"/>
+        </linearGradient>
+      </defs>
+      <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#lg-logo)"/>
+      <rect x="1.5" y="1.5" width="37" height="37" rx="10.5" fill="none" stroke="rgba(255,255,255,.35)"/>
+      <g fill="#0a0c16" opacity=".92">
+        <rect x="9" y="20" width="4" height="11" rx="1.6"/>
+        <rect x="15" y="14" width="4" height="17" rx="1.6"/>
+        <rect x="21" y="9" width="4" height="22" rx="1.6"/>
+        <rect x="27" y="16" width="4" height="15" rx="1.6"/>
+      </g>
+    </svg>
+    <span class="wordmark">Sheet<b>2</b>Synth</span>
+  </div>
+
+  <nav class="tabs" id="tabs" role="tablist">
+    <span class="tab-indicator" id="tab-indicator"></span>
+    <button class="tab" role="tab" data-tab="convert"><svg><use href="#i-sparkles"/></svg><span>Convert</span></button>
+    <button class="tab" role="tab" data-tab="library"><svg><use href="#i-library"/></svg><span>Library</span><em class="tab-count" id="lib-count">0</em></button>
+    <button class="tab" role="tab" data-tab="player"><svg><use href="#i-play"/></svg><span>Player</span></button>
+  </nav>
+
+  <div class="chrome-right">
+    <button class="job-pill" id="job-pill" hidden title="Conversion in progress">
+      <svg class="ring" viewBox="0 0 36 36"><circle class="ring-bg" cx="18" cy="18" r="15"/><circle class="ring-fg" cx="18" cy="18" r="15" pathLength="100"/></svg>
+      <span class="job-pill-text"><b id="job-pill-pct">0%</b><small id="job-pill-stage">Starting</small></span>
+    </button>
+    <div class="win-ctrls">
+      <button class="win-btn" data-win="min" title="Minimize"><svg><use href="#i-min"/></svg></button>
+      <button class="win-btn" data-win="full" title="Toggle full screen (F11)"><svg><use href="#i-fullscreen"/></svg></button>
+      <button class="win-btn close" data-win="close" title="Close"><svg><use href="#i-close"/></svg></button>
+    </div>
+  </div>
+</header>
+
+<main class="views" id="views">
+  <!-- ============================== CONVERT ============================== -->
+  <section class="view" data-view="convert" id="view-convert">
+    <div class="convert-stage" id="convert-compose">
+      <div class="busy-note" id="busy-note" hidden>
+        <span class="pulse-dot"></span><span>A song is converting &mdash; anything you add now waits in line.</span>
+        <button class="btn ghost sm" id="busy-back" type="button">Back to progress</button>
+      </div>
+      <div class="hero">
+        <div class="eyebrow"><span class="pulse-dot"></span>Sheet music &rarr; Synthesia MIDI &rarr; video</div>
+        <h1 class="headline">
+          <span class="line">Turn any sheet music</span>
+          <span class="line"><span class="grad-text">into music you can play.</span></span>
+        </h1>
+        <p class="sub">Paste a YouTube link, or drop a video, a PDF, page photos, MusicXML or a MIDI file.
+          Sheet2Synth reads every bar, follows a performance and writes a MIDI that plays exactly like it.</p>
+      </div>
+
+      <form class="command" id="command" autocomplete="off">
+        <div class="command-glow" aria-hidden="true"></div>
+        <div class="command-inner">
+          <span class="command-icon" id="command-icon"><svg><use href="#i-link"/></svg></span>
+          <input id="source" name="source" spellcheck="false"
+                 placeholder="Paste a YouTube link, or drop sheet music or a video anywhere">
+          <button type="button" class="btn ghost" id="browse-video"><svg><use href="#i-film"/></svg><span>Browse</span></button>
+          <button type="submit" class="btn primary big" id="convert-btn">
+            <span>Convert</span><svg><use href="#i-arrow-right"/></svg>
+          </button>
+        </div>
+      </form>
+      <p class="command-hint" id="command-hint"><kbd>Ctrl</kbd> <kbd>V</kbd> to paste &middot; drag files onto the window (several page images = several pages) &middot; <kbd>F11</kbd> full screen</p>
+
+      <div class="source-card" id="source-card" hidden>
+        <div class="source-thumb" id="source-thumb"></div>
+        <div class="source-meta">
+          <span class="source-kind" id="source-kind">YouTube</span>
+          <h3 id="source-title">Loading title&hellip;</h3>
+          <p id="source-sub"></p>
+        </div>
+        <button class="icon-btn" id="source-clear" title="Clear"><svg><use href="#i-close"/></svg></button>
+      </div>
+
+      <div class="rec-card" id="rec-card" hidden>
+        <div class="rec-ico"><svg><use href="#i-wave"/></svg></div>
+        <div class="rec-body">
+          <b>Performance to follow</b>
+          <div class="rec-row">
+            <input id="opt-recording" spellcheck="false" placeholder="YouTube link, or an audio / video file of someone playing it">
+            <button type="button" class="btn ghost small" id="pick-recording"><svg><use href="#i-folder"/></svg>Browse</button>
+            <button type="button" class="icon-btn" id="rec-clear" title="No recording"><svg><use href="#i-close"/></svg></button>
+          </div>
+          <small id="rec-note">Optional. With one, the MIDI plays with its timing, dynamics and pedal; without one, at the score&rsquo;s tempo.</small>
+        </div>
+      </div>
+
+      <div class="tune" id="tune">
+        <button type="button" class="tune-head" id="tune-head" aria-expanded="false">
+          <span class="tune-title"><svg><use href="#i-sliders"/></svg>Fine-tune</span>
+          <span class="tune-summary" id="tune-summary"></span>
+          <svg class="chev"><use href="#i-chevron"/></svg>
+        </button>
+        <div class="tune-body" id="tune-body">
+          <div class="tune-grid">
+            <label class="field wide">
+              <span>Title</span>
+              <input id="opt-title" placeholder="From the video">
+            </label>
+            <label class="field">
+              <span>Key</span>
+              <select id="opt-key"></select>
+              <small>Only if the score never shows it</small>
+            </label>
+            <label class="field">
+              <span>Time signature</span>
+              <select id="opt-time">
+                <option value="">Auto-detect</option>
+                <option>2/4</option><option>3/4</option><option>4/4</option><option>5/4</option>
+                <option>6/8</option><option>9/8</option><option>12/8</option><option>2/2</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Tempo (BPM)</span>
+              <input id="opt-bpm" type="number" min="20" max="400" step="1" placeholder="Auto">
+            </label>
+            <label class="field swing">
+              <span>Swing <output id="opt-swing-out">Off</output></span>
+              <input id="opt-swing" type="range" min="0.5" max="0.75" step="0.01" value="0.5">
+            </label>
+            <div class="field range2">
+              <span>Section of the video</span>
+              <div class="pair">
+                <input id="opt-start" placeholder="Start 0:00">
+                <svg><use href="#i-arrow-right"/></svg>
+                <input id="opt-end" placeholder="End">
+              </div>
+            </div>
+            <div class="field toggles">
+              <label class="toggle"><input type="checkbox" id="opt-align" checked><i></i>
+                <span><b>Align to audio</b><small>Exact timing, dynamics &amp; pedal</small></span></label>
+              <label class="toggle"><input type="checkbox" id="opt-guitar" checked><i></i>
+                <span><b>Guitar tab</b><small>Chords, melody tab &amp; MusicXML</small></span></label>
+            </div>
+            <div class="field out">
+              <span>Save to</span>
+              <div class="pair">
+                <input id="opt-out" spellcheck="false">
+                <button type="button" class="btn ghost small" id="pick-out"><svg><use href="#i-folder"/></svg>Change</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="features">
+        <div class="feature"><span class="f-ico c1"><svg><use href="#i-eye"/></svg></span>
+          <div><b>Reads the score</b><small>Every system, stitched bar by bar</small></div></div>
+        <div class="feature"><span class="f-ico c2"><svg><use href="#i-wave"/></svg></span>
+          <div><b>Listens to the take</b><small>Timing, velocity &amp; pedal from the audio</small></div></div>
+        <div class="feature"><span class="f-ico c3"><svg><use href="#i-keys"/></svg></span>
+          <div><b>Ready to practise</b><small>Synthesia MIDI, MusicXML &amp; guitar tab</small></div></div>
+      </div>
+    </div>
+
+    <!-- running / done / error -->
+    <div class="convert-stage run" id="convert-run" hidden>
+      <div class="run-head">
+        <div class="run-thumb" id="run-thumb"></div>
+        <div class="run-title">
+          <span class="run-state" id="run-state"><span class="pulse-dot"></span>Converting</span>
+          <h2 id="run-name">New song</h2>
+          <p><span id="run-elapsed">0:00</span> elapsed <span class="dotsep"></span> <span id="run-eta">estimating&hellip;</span></p>
+        </div>
+        <div class="run-actions">
+          <button class="btn ghost" id="queue-add" type="button" title="Add more songs; they convert one after another"><svg><use href="#i-plus"/></svg>Queue another</button>
+          <button class="btn danger-ghost" id="cancel-btn"><svg><use href="#i-stop"/></svg>Cancel</button>
+        </div>
+      </div>
+      <div class="queue" id="queue" hidden aria-live="polite">
+        <span class="queue-label">Up next</span>
+        <div class="queue-items" id="queue-items"></div>
+      </div>
+
+      <div class="overall">
+        <div class="overall-num"><span id="overall-pct">0</span><i>%</i></div>
+        <div class="overall-bar"><div class="overall-fill" id="overall-fill"><span class="sheen"></span></div></div>
+        <p class="overall-detail" id="overall-detail">Starting&hellip;</p>
+      </div>
+
+      <ol class="timeline" id="timeline"></ol>
+
+      <div class="done-card" id="done-card" hidden>
+        <div class="done-badge"><svg><use href="#i-check"/></svg></div>
+        <div class="done-text">
+          <h3 id="done-title">Your MIDI is ready</h3>
+          <p id="done-sub"></p>
+          <div class="done-stats" id="done-stats"></div>
+        </div>
+        <div class="done-actions">
+          <button class="btn primary" id="done-play"><svg><use href="#i-play"/></svg>Play now</button>
+          <button class="btn ghost" id="done-synthesia"><svg><use href="#i-keys"/></svg>Open in Synthesia</button>
+          <div class="ghost-col" style="grid-template-columns:1fr 1fr">
+            <button class="btn ghost" id="done-folder"><svg><use href="#i-folder"/></svg>Folder</button>
+            <button class="btn ghost" id="done-again"><svg><use href="#i-plus"/></svg>New</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="error-card" id="error-card" hidden>
+        <div class="err-ico"><svg><use href="#i-alert"/></svg></div>
+        <div><h3 id="error-title">Conversion failed</h3><p id="error-msg"></p></div>
+        <div class="err-actions"><button class="btn ghost" id="error-back"><svg><use href="#i-arrow-left"/></svg>Edit options</button>
+        <button class="btn primary" id="error-retry"><svg><use href="#i-refresh"/></svg>Try again</button></div>
+      </div>
+
+      <details class="console" id="console">
+        <summary><svg class="chev"><use href="#i-chevron"/></svg><span>Log</span><em id="log-count">0 lines</em>
+          <button type="button" class="icon-btn tiny" id="log-copy" title="Copy log"><svg><use href="#i-copy"/></svg></button></summary>
+        <pre id="log"></pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- ============================== LIBRARY ============================== -->
+  <section class="view" data-view="library" id="view-library">
+    <div class="lib-head">
+      <div>
+        <h2 class="section-title">Library</h2>
+        <p class="section-sub" id="lib-summary">&nbsp;</p>
+      </div>
+      <div class="lib-tools">
+        <label class="search">
+          <svg><use href="#i-search"/></svg>
+          <input id="lib-search" placeholder="Search songs" spellcheck="false">
+          <kbd>Ctrl F</kbd>
+        </label>
+        <div class="seg" id="lib-filter">
+          <button data-filter="all" class="on">All</button>
+          <button data-filter="aligned">Aligned</button>
+          <button data-filter="attention">Attention</button>
+        </div>
+        <div class="select-wrap">
+          <svg><use href="#i-sort"/></svg>
+          <select id="lib-sort">
+            <option value="new">Newest</option>
+            <option value="old">Oldest</option>
+            <option value="title">Title A&ndash;Z</option>
+            <option value="long">Longest</option>
+            <option value="bpm">Fastest</option>
+          </select>
+        </div>
+        <button class="icon-btn" id="lib-add" title="Add a song folder"><svg><use href="#i-plus"/></svg></button>
+        <button class="icon-btn" id="lib-rescan" title="Rescan output folder"><svg><use href="#i-refresh"/></svg></button>
+      </div>
+    </div>
+    <div class="lib-grid" id="lib-grid"></div>
+    <div class="empty" id="lib-empty" hidden>
+      <div class="empty-art"><svg><use href="#i-library"/></svg></div>
+      <h3 id="lib-empty-title">No songs yet</h3>
+      <p id="lib-empty-sub">Everything you convert lands here, ready to play.</p>
+      <button class="btn primary" id="lib-empty-go"><svg><use href="#i-sparkles"/></svg>Convert your first song</button>
+    </div>
+  </section>
+
+  <!-- ============================== PLAYER ============================== -->
+  <section class="view" data-view="player" id="view-player">
+    <div class="player-bar" id="player-bar" hidden>
+      <button class="btn ghost small" id="player-back"><svg><use href="#i-arrow-left"/></svg>Library</button>
+      <div class="player-title">
+        <h2 id="player-name"></h2>
+        <div class="chips" id="player-chips"></div>
+      </div>
+      <div class="player-actions">
+        <button class="btn ghost small" id="player-synthesia"><svg><use href="#i-keys"/></svg>Synthesia</button>
+        <button class="btn ghost small" id="player-score"><svg><use href="#i-score"/></svg>Score</button>
+        <button class="btn ghost small" id="player-folder"><svg><use href="#i-folder"/></svg>Folder</button>
+        <button class="btn primary small" id="player-export"><svg><use href="#i-film"/></svg>Export video</button>
+      </div>
+    </div>
+    <div class="player-stage" id="player-stage">
+      <div class="player-host" id="player-host"></div>
+      <div class="player-placeholder" id="player-placeholder" hidden>
+        <canvas id="rain"></canvas>
+        <div class="ph-card">
+          <div class="ph-ico"><svg><use href="#i-keys"/></svg></div>
+          <h3 id="ph-title">Pick a song to play</h3>
+          <p id="ph-sub">Open anything from your library and it plays right here.</p>
+          <div class="ph-actions" id="ph-actions"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="drop-overlay" id="drop-overlay" hidden>
+  <div class="drop-box"><svg><use href="#i-film"/></svg><h3>Drop it to convert it</h3><p>Video &middot; PDF &middot; page images &middot; MusicXML &middot; MIDI &middot; or a recording to follow</p></div>
+</div>
+<div class="menu" id="menu" hidden></div>
+<div class="modal-root" id="modal-root" hidden></div>
+<div class="toasts" id="toasts"></div>
+<canvas class="confetti" id="confetti"></canvas>
+
+<script src="js/icons.js"></script>
+<script src="js/fx.js"></script>
+<script src="js/mock.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -6,6 +6,7 @@
 !/requirements.txt
 !/sheet2synth/
 !/tests/
+!/docs/
 
 __pycache__/
 *.pyc
