@@ -914,6 +914,12 @@
   //   note: gradient | flat | glass | neon;  keys: ivory | dark | paper
   //   fx: sparks | embers | stars | none (particles when a note starts)
   var THEMES = [
+    // Recital: a walnut concert hall, gold-leaf right hand, claret-velvet left hand, ivory keys
+    // under a felt strip; no particles, hardly any glow
+    { id: 'recital', name: 'Recital', bg: ['#0d0906', '#130d09', '#22170f'], haze: ['#d4ae5f', 0.07],
+      R: '#d6b05c', L: '#b4506a', note: 'flat', radius: 2, glow: 0.18, beam: 0.08,
+      hit: ['#c9a45c', '#c9a45c'], keys: 'paper', fx: 'none', felt: '#5e1a26', line: '#e9dcbc', lanes: 0.03,
+      bars: 0.07, vignette: 0.38, text: '#f1e7d0', muted: '#b2a284' },
     { id: 'aurora', name: 'Aurora', bg: ['#0a0c16', '#0d0f21', '#1b1636'], haze: ['#7c5cff', 0.16],
       R: '#f5a524', L: '#22d3ee', note: 'gradient', radius: 5, glow: 1, beam: 0.32,
       hit: ['#7c5cff', '#22d3ee'], keys: 'ivory', fx: 'sparks', line: '#ffffff', lanes: 0.035,
@@ -1786,11 +1792,11 @@
     function loadPrefs() {
       try { var v = root.localStorage && root.localStorage.getItem(PREF_KEY); return v ? JSON.parse(v) : {}; } catch (e) { return {}; }
     }
-    var view = { theme: 'aurora', fall: 3.0, labels: 'off', range: 'full', particles: true, bars: true, clean: false };
+    var view = { theme: 'recital', fall: 3.0, labels: 'off', range: 'full', particles: true, bars: true, clean: false };
     (function (pr) {
       for (var k in pr) if (Object.prototype.hasOwnProperty.call(view, k) && pr[k] !== undefined && pr[k] !== null) view[k] = pr[k];
     }(Object.assign({}, loadPrefs(), opts.view || {})));
-    if (!THEMES.some(function (th) { return th.id === view.theme; })) view.theme = 'aurora';
+    if (!THEMES.some(function (th) { return th.id === view.theme; })) view.theme = 'recital';
     view.fall = clamp(+view.fall || 3, 0.8, 8);
     function savePrefs() {
       try { if (root.localStorage) root.localStorage.setItem(PREF_KEY, JSON.stringify(view)); } catch (e) { /* private mode */ }
@@ -1798,6 +1804,12 @@
     }
     var renderer = new Renderer(canvas, song, { reduced: reduced });
     var dirty = true;
+    // redraw on demand: the frame loop runs while playing or while something
+    // changed, then stops (a paused, unchanged player costs nothing)
+    function kick() {
+      dirty = true;
+      if (!raf && !destroyed) { lastFrame = perfNow(); raf = requestAnimationFrame(frame); }
+    }
     function applyView() {
       renderer.set({ theme: view.theme, fall: view.fall / zoom, labels: view.labels, range: view.range,
                      particles: view.particles, bars: view.bars });
@@ -1811,7 +1823,7 @@
       rootEl.classList.toggle('s2s-clean', !!view.clean);
       drawMini();
       updatePanel();
-      dirty = true;
+      kick();
     }
     function setView(patch, persist) {
       var relayout = false;
@@ -1833,7 +1845,7 @@
       dpr = Math.min(root.devicePixelRatio || 1, 3);
       renderer.setSize(W, H, dpr);
       drawMini();
-      dirty = true;
+      kick();
     }
     function pps() { return renderer.pps(); }
 
@@ -2123,11 +2135,12 @@
         var c = engine.ensureCtx();
         if (!c) { pending = false; return Promise.resolve(); }
         var resumed = c.state === 'suspended' && c.resume ? c.resume() : Promise.resolve();
-        dirty = true;
+        kick();
         return Promise.all([resumed, ensureBank()]).then(function () {
           if (destroyed || !pending) return;
           pending = false;
           engine.start(engine.pos);
+          kick();
           emit(true);
         }, function () { pending = false; emit(true); });
       },
@@ -2135,7 +2148,7 @@
         pending = false;
         if (engine.playing) engine.stop(false);
         if (audio && !audio.paused) audio.pause();
-        dirty = true; emit(true);
+        kick(); emit(true);
       },
       toggle: function () { if (engine.playing || pending) api.pause(); else api.play(); },
       seek: function (sec) {
@@ -2144,13 +2157,13 @@
           try { audio.currentTime = engine.pos + audioOffset; } catch (e) { /* ignore */ }
           lastHardSeek = perfNow();
         }
-        renderer.reset(); clk.on = false; dirty = true; emit(true);
+        renderer.reset(); clk.on = false; kick(); emit(true);
       },
       setRate: function (r) {
         engine.setRate(r);
         setRateUi(engine.rate);
         if (audio) audio.playbackRate = engine.rate;
-        dirty = true; emit(true);
+        kick(); emit(true);
       },
       setMode: function (m) {
         if (m !== 'midi' && m !== 'original' && m !== 'both') return;
@@ -2171,7 +2184,7 @@
           if (loopB !== null && loopB - loopA < 0.05) loopB = null;
           engine.setLoop(loopA, loopB);
         }
-        updateLoopUi(); dirty = true;
+        updateLoopUi(); kick();
       },
       setHandMuted: function (hand, muted) {
         engine.setHandMuted(hand, muted);
@@ -2179,7 +2192,7 @@
           if (handBtns[i].getAttribute('data-hand') === hand) handBtns[i].classList.toggle('is-off', !!muted);
         }
       },
-      setZoom: function (z) { zoom = clamp(+z || 1, 0.35, 4); renderer.set({ fall: view.fall / zoom }); dirty = true; },
+      setZoom: function (z) { zoom = clamp(+z || 1, 0.35, 4); renderer.set({ fall: view.fall / zoom }); kick(); },
       setView: function (patch) { setView(patch || {}); },
       getView: function () { return Object.assign({}, view); },
       renderer: renderer,
@@ -2196,7 +2209,7 @@
         if (rootEl.parentNode) rootEl.parentNode.removeChild(rootEl);
       }
     };
-    engine.onEnded = function () { if (audio && !audio.paused) audio.pause(); dirty = true; emit(true); };
+    engine.onEnded = function () { if (audio && !audio.paused) audio.pause(); kick(); emit(true); };
 
     // ------------------------------------------------------------ interaction
     playBtn.addEventListener('click', function () { api.toggle(); });
@@ -2237,18 +2250,18 @@
       try { seekEl.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
       var f = fracAt(e); previewT = f * duration; showTip(f);
       if (!engine.playing) api.seek(previewT);
-      dirty = true;
+      kick();
       e.preventDefault();
     });
     seekEl.addEventListener('pointermove', function (e) {
       var f = fracAt(e); showTip(f);
-      if (dragging) { previewT = f * duration; if (!engine.playing) api.seek(previewT); dirty = true; }
+      if (dragging) { previewT = f * duration; if (!engine.playing) api.seek(previewT); kick(); }
     });
     function endDrag(e) {
       if (!dragging) return;
       dragging = false; seekEl.classList.remove('is-drag');
       if (e && e.type === 'pointerup') api.seek(fracAt(e) * duration);
-      previewT = null; dirty = true;
+      previewT = null; kick();
     }
     seekEl.addEventListener('pointerup', endDrag);
     seekEl.addEventListener('pointercancel', endDrag);
@@ -2326,14 +2339,15 @@
     else root.addEventListener('resize', layout);
 
     function frame() {
+      raf = 0;
       if (destroyed) return;
-      raf = requestAnimationFrame(frame);
       var now = perfNow(), dt = Math.min(0.1, (now - lastFrame) / 1000);
       lastFrame = now;
       engine.update();
       var t = previewT !== null ? previewT : displayTime();
       syncAudio(engine.time());
-      if (!dirty && !engine.playing && !renderer.particles.length && t === lastT) return;
+      if (!dirty && !engine.playing && !pending && !renderer.particles.length && t === lastT) return;   // idle: stop
+      raf = requestAnimationFrame(frame);
       dirty = false;
       renderer.draw(t, dt, { spawn: engine.playing && previewT === null });
       lastT = t;

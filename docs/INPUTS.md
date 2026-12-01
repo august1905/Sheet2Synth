@@ -116,7 +116,9 @@ the recording decides when, how long and how loud** (and the sustain pedal).
    jingle or applause is skipped, and a few extra passes follow the performer's
    tempo changes. Notes heard but not in the sheet never go into the MIDI; sheet
    notes nobody plays keep their place.
-4. `synthesia.mid` gets the recording's timing, note lengths, loudness and pedal;
+4. `synthesia.mid` plays every sheet note at its written rhythm on the recording's
+   tempo curve, with the recording's loudness and pedal (swing detected and kept);
+   `--timing performance` puts each heard note where it was played instead.
    `player.html` can play the recording against it ("Original" / "Both").
 
 Tips:

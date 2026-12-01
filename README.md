@@ -7,21 +7,31 @@ page-turning sheet music (its own audio is the performance), or a file: **PDF**,
 images** (scans or photos), **MusicXML** or **MIDI**, optionally with a **recording** to
 follow (a YouTube link, video or audio file). See [docs/INPUTS.md](docs/INPUTS.md).
 
-The sheet decides **which** notes; the video's audio decides **when, how long and
-how loud** (and the sustain pedal). Notes that are only in the audio (a channel
-intro, a backing track, extra notes the performer adds) never go into the MIDI.
-What's played only corrects the sheet *reading* (Audiveris slips), never adds to it:
+**The sheet music is played as written**: every note of the sheet, at exactly its written
+rhythm (chords together, eighths even, ties held). The performance (the video's audio, or
+a recording you add) only sets **the tempo**, as one smooth curve through the notes it
+plays (rubato, ritardandi, fermatas and pauses included), plus **how loud** each note is
+and **the pedal** (put on the notes it belongs to). Swung eighths are detected and played
+swung. Notes that are only in the audio (a channel intro, a backing track, extra notes the
+performer adds) never go into the MIDI; written bars past the end of the recording keep
+the piece's tempo. Heard notes end up a median of 4–19 ms from where they were played on
+the test songs. `--timing performance` instead puts each heard note exactly where it was
+played (the old behaviour).
+
+What's played also corrects the sheet *reading* (Audiveris slips), never adds to it:
 
 - a single note heard 1–2 semitones or an octave from where it was read takes the
   played pitch; a run of notes heard an octave off is a missed 8va;
-- a chord read in the wrong place inside its bar takes the time it's played (as a whole:
-  a chord heard where the sheet puts it keeps all its notes together, so a note the model
-  missed is never pulled onto a same-pitch note the performer adds elsewhere);
+- a chord read in the wrong place inside its bar moves, as a whole, to the written
+  position where it is played (a chord heard where the sheet puts it keeps all its notes);
 - an unheard note that continues the same pitch exactly where it ends is a tie the
-  reader missed, and is merged into one held note.
+  reader missed, and is merged into one held note;
+- a page a video shows twice in a row (captured again during a page turn, sooner than
+  its music can be played) is read once; a page shown again *after* it was played is a
+  repeat and is kept.
 
-Sheet notes nobody plays keep their place, timed from their chord or the tempo.
-Every correction is listed in `work/align_report.json`.
+Every correction is listed in `work/align_report.json`; song.json `align` has
+`tempo_dev_ms` (how close the heard notes are to the curve) and `swing`.
 
 ## Setup
 
@@ -38,7 +48,7 @@ checkpoint (~165 MB) downloads on first use to `~/piano_transcription_inference_
 ## Run
 
 ```bash
-python -m sheet2synth                      # fullscreen desktop app (Convert / Library / Player)
+python -m sheet2synth                      # fullscreen desktop app (Convert / Library / Player), classical design, light/dark
 python -m sheet2synth "<url or video>" -o "<out dir>" [options]
 python -m sheet2synth "Nocturne.pdf" -o "<out dir>" [--recording "<link, video or audio>"]
 python -m sheet2synth "page 1.jpg" "page 2.jpg" -o "<out dir>"   # pages in playing order
@@ -48,7 +58,7 @@ python -m sheet2synth realign "<song dir>" # redo only the audio alignment (seco
 
 Options: `--key Eb` and `--time 4/4` (only when the video never shows them),
 `--bpm`, `--swing 0.62`, `--start/--end` seconds, `--expand-repeats`, `--staves`,
-`--clefs`, `--step`, `--keep-color`, `--no-guitar`, `--no-align` (old grid-timed MIDI),
+`--clefs`, `--step`, `--keep-color`, `--no-guitar`, `--no-align` (old grid-timed MIDI), `--timing performance`,
 `--title`, `--recording` (sheet files: the performance to follow; without one the MIDI is
 on the score's grid at `--bpm`, the score's tempo mark, or 100 BPM).
 
@@ -87,8 +97,8 @@ locked to the audio clock, so the motion is smooth and the notes hit the keys ex
 they sound. **Original** and **Both** play the recording on the piano's own audio clock
 (sample-exact at 1x; at other speeds a pitch-preserving fallback follows it).
 
-The palette button (or `D`) opens the design panel: 8 designs (Aurora, Neon, Classic,
-Midnight, Sunset, Mono, Paper, Galaxy), note speed, note names on the notes and/or keys,
+The palette button (or `D`) opens the design panel: 9 designs (Recital, the default, plus
+Aurora, Neon, Classic, Midnight, Sunset, Mono, Paper, Galaxy), note speed, note names on the notes and/or keys,
 88 keys or the song's range, particles, bar lines, and **Clean view** (controls fade out
 while playing). `F` toggles full screen, `N` cycles note names, `C` clean view. The choice
 is remembered.

@@ -55,8 +55,13 @@ other owners' files. Other agents are editing the same working tree right now.
   "aligned": true,
   "align": {                                           // null when not aligned
     "score_notes": 3267, "matched": 3190, "score_only": 77, "audio_only": 41,
-    "onset_f1_50ms": 0.97, "median_abs_err_ms": 6.1, "p95_abs_err_ms": 21.0
-  },
+    "onset_f1_50ms": 0.97, "median_abs_err_ms": 6.1, "p95_abs_err_ms": 21.0,
+    "timing": "sheet",            // "sheet" (default) | "performance" (--timing)
+    "tempo_dev_ms": 15.0,         // heard notes vs the tempo curve: median / p90
+    "tempo_dev_p90_ms": 60.0,
+    "swing": 0.64,                // played position of swung off-beat eighths, or null
+    "split_chord_pct": 0.0        // chord notes > 80 ms apart in the MIDI
+  },                              // matched counts are diagnostics: don't show them as a score
   "audio": "work/audio.m4a",                           // relative, or null
   "thumbnail": "work/thumb.jpg",                       // relative, or null
   "files": {"midi": "synthesia.mid", "player": "player.html",
@@ -81,7 +86,10 @@ info = pipeline.realign(out_dir, log=print, progress=None, cancel=None)  # re-ru
   `frac` is 0..1 within the stage. Called from the worker thread.
 - `cancel`: a `threading.Event`; when set, `run` raises `pipeline.Cancelled` at
   the next checkpoint.
-- New CLI flags: `--no-align` (old behaviour), `--title`.
+- New CLI flags: `--no-align` (old behaviour), `--title`, `--timing sheet|performance`.
+  Sheet timing (default): every note at its written beat (MIDI ticks = the sheet's
+  rhythm), one smooth tempo curve from the recording; `align.align(..., timing=,
+  time_sig=, progress=)`.
 - `run` always downloads the audio as well as the video (the audio is the timing truth).
 - At the end `run` calls `player.write_player(out_dir)` inside try/except (B's module
   may not exist yet).

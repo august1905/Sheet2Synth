@@ -10,42 +10,53 @@ window.MockApi = (function () {
     return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
   }
 
-  /* procedural "sheet music" thumbnail (black on white, like a real sheet frame) */
+  /* procedural "sheet music" thumbnail (black on white, like a real sheet frame): a JPEG behind a
+     short blob: URL, like the real app's work/thumb.jpg served over http (lazy, decoded off-thread) */
+  const thumbCache = new Map();
   function sheetThumb(seed) {
+    if (thumbCache.has(seed)) return thumbCache.get(seed);
     const r = rng(seed), W = 640, H = 300;
-    let s = `<svg xmlns='http://www.w3.org/2000/svg' width='${W}' height='${H}' viewBox='0 0 ${W} ${H}'><rect width='100%' height='100%' fill='white'/>`;
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
+    g.strokeStyle = '#000'; g.fillStyle = '#000';
+    const line = (x1, y1, x2, y2, w) => { g.lineWidth = w; g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); };
     const staves = [62, 172];
     for (const top of staves) {
-      for (let i = 0; i < 5; i++) s += `<line x1='12' x2='${W - 8}' y1='${top + i * 11}' y2='${top + i * 11}' stroke='black' stroke-width='1.3'/>`;
-      s += `<line x1='12' x2='12' y1='${top}' y2='${top + 44}' stroke='black' stroke-width='2'/>`;
+      for (let i = 0; i < 5; i++) line(12, top + i * 11, W - 8, top + i * 11, 1.3);
+      line(12, top, 12, top + 44, 2);
     }
-    s += `<text x='18' y='${staves[0] + 40}' font-size='52' font-family='Segoe UI Symbol'>&#x1D11E;</text>`;
-    s += `<text x='20' y='${staves[1] + 30}' font-size='38' font-family='Segoe UI Symbol'>&#x1D122;</text>`;
+    g.font = '52px "Segoe UI Symbol"'; g.fillText('\u{1D11E}', 18, staves[0] + 40);
+    g.font = '38px "Segoe UI Symbol"'; g.fillText('\u{1D122}', 20, staves[1] + 30);
     const bars = 3 + ((r() * 2) | 0), bw = (W - 90) / bars;
     for (let b = 0; b < bars; b++) {
       const x0 = 80 + b * bw;
-      for (const top of staves) s += `<line x1='${x0 + bw - 6}' x2='${x0 + bw - 6}' y1='${top}' y2='${top + 44}' stroke='black' stroke-width='1.6'/>`;
+      for (const top of staves) line(x0 + bw - 6, top, x0 + bw - 6, top + 44, 1.6);
       const n = 4 + ((r() * 5) | 0);
       for (let k = 0; k < n; k++) {
         const x = x0 + 14 + k * ((bw - 30) / n);
         for (const [si, top] of staves.entries()) {
           const chord = 1 + ((r() * (si ? 2 : 3)) | 0);
-          let ys = [];
+          const ys = [];
           for (let c = 0; c < chord; c++) ys.push(top - 10 + ((r() * 12) | 0) * 5.5);
-          ys.forEach(y => { s += `<ellipse cx='${x}' cy='${y}' rx='6.2' ry='4.4' transform='rotate(-20 ${x} ${y})' fill='black'/>`; });
+          ys.forEach(y => { g.beginPath(); g.ellipse(x, y, 6.2, 4.4, -20 * Math.PI / 180, 0, 2 * Math.PI); g.fill(); });
           const up = si === 0;
           const y1 = up ? Math.min(...ys) - 34 : Math.max(...ys) + 34;
           const sx = up ? x + 5.5 : x - 5.5;
-          s += `<line x1='${sx}' x2='${sx}' y1='${up ? Math.max(...ys) : Math.min(...ys)}' y2='${y1}' stroke='black' stroke-width='1.5'/>`;
+          line(sx, up ? Math.max(...ys) : Math.min(...ys), sx, y1, 1.5);
           if (k % 2 === 0 && k + 1 < n) {
             const nx = x0 + 14 + (k + 1) * ((bw - 30) / n) + (up ? 5.5 : -5.5);
-            s += `<line x1='${sx}' x2='${nx}' y1='${y1}' y2='${y1 + (r() - 0.5) * 8}' stroke='black' stroke-width='5'/>`;
+            line(sx, y1, nx, y1 + (r() - 0.5) * 8, 5);
           }
         }
       }
-      if (r() < 0.7) s += `<text x='${x0 + 10}' y='${staves[0] - 22}' font-size='19' font-family='Times New Roman'>${['Cmaj7', 'Am7', 'Dm7', 'G7', 'F#7', 'Bm7', 'E7'][(r() * 7) | 0]}</text>`;
+      if (r() < 0.7) { g.font = '19px "Times New Roman"'; g.fillText(['Cmaj7', 'Am7', 'Dm7', 'G7', 'F#7', 'Bm7', 'E7'][(r() * 7) | 0], x0 + 10, staves[0] - 22); }
     }
-    return 'data:image/svg+xml;utf8,' + encodeURIComponent(s + '</svg>');
+    const bin = atob(cv.toDataURL('image/jpeg', 0.85).split(',')[1]), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([u8], { type: 'image/jpeg' }));
+    thumbCache.set(seed, url);
+    return url;
   }
 
   const now = Date.now(), day = 86400000;
@@ -56,7 +67,7 @@ window.MockApi = (function () {
       id, path: 'C:\\Users\\you\\Sheet2Synth\\' + o.title, added: iso(o.t), created: iso(o.t),
       missing: false, can_realign: !!o.aligned, can_reconvert: !!o.aligned, legacy: !o.aligned,
       source: null, aligned: false, align: null, audio: o.aligned ? 'work/audio.m4a' : null,
-      thumbnail: 'work/thumb.jpg', thumb_url: sheetThumb(o.title), youtube_id: null,
+      thumbnail: 'work/thumb.jpg', thumb_url: 'thumb_url' in o ? o.thumb_url : sheetThumb(o.title), youtube_id: null,
       files: { midi: 'synthesia.mid', player: 'player.html', score: 'score.musicxml', tab: 'guitar_tab.txt' },
       midi_url: null, audio_url: null
     }, o);
@@ -74,6 +85,14 @@ window.MockApi = (function () {
   ];
   const params = new URLSearchParams(location.search);
   if (params.get('empty') === '1') songs = [];
+  // ?songs=60: a big library (performance checks)
+  const many = +params.get('songs') || 0;
+  for (let i = songs.length; i < many; i++) {
+    const b = songs[i % 9];
+    songs.push(song(i + 1, { title: b.title.replace(/ \(.*\)$/, '') + ' No. ' + (i + 1), t: now - (i + 1) * 0.7 * day,
+      duration: b.duration, bpm: b.bpm, key_fifths: b.key_fifths, time: b.time, measures: b.measures, notes: b.notes,
+      aligned: b.aligned, align: b.align, missing: i % 23 === 6, thumb_url: b.thumb_url }));
+  }
 
   /* tiny SMF writer so the player (if installed) has real MIDI bytes in mock mode */
   function demoMidi(seed) {
@@ -111,6 +130,7 @@ window.MockApi = (function () {
     write: ['writing synthesia.mid (Right Hand / Left Hand)', 'writing score.musicxml', 'writing guitar tab + chords', 'writing player.html', 'done: synthesia.mid']
   };
   const DUR = { download: 2.2, frames: 2.6, omr: 4.2, transcribe: 3.2, align: 2.4, write: 1.4 };
+  const COARSE = params.get('coarse') === '1';
 
   const jobs = {};
   function snapshot(cursor, id) {
@@ -138,7 +158,11 @@ window.MockApi = (function () {
       if (job.cancelReq) { job.state = 'cancelled'; job.ended = Date.now(); job.logs.push('Cancelled.'); clearInterval(timer); return nextFromQueue(); }
       const st = order[si], d = DUR[st] * 1000 / speed;
       const k = Math.min(1, (performance.now() - t0) / d);
-      job.stage = st; job.frac = k; job.stages[st] = k;
+      // ?coarse=1 reports like the real pipeline: OMR per Audiveris batch, transcribe/align
+      // silent until they finish, write 0 -> 0.6 -> 1
+      const rep = !COARSE ? k : st === 'omr' ? Math.floor(k * 3) / 3 : st === 'write' ? (k < 0.6 ? 0 : 0.6)
+        : st === 'transcribe' || st === 'align' ? 0 : k;
+      job.stage = st; job.frac = rep; job.stages[st] = rep;
       const lines = LOGS[st];
       while (li < lines.length && k >= li / lines.length) {
         const ln = lines[li++].replace('{title}', title);
@@ -215,6 +239,14 @@ window.MockApi = (function () {
     win_minimize: async () => {}, win_maximize: async () => {}, win_toggle_fullscreen: async () => false, win_set_fullscreen: async () => false, win_close: async () => {},
     demo_midi: demoMidi
   };
+
+  // ?lat=150: every bridge call answers after ~150 ms (pywebview under load), for checks
+  const LAT = +params.get('lat') || 0;
+  if (LAT) Object.keys(api).forEach(k => {
+    const f = api[k];
+    if (k === 'demo_midi' || typeof f !== 'function') return;
+    api[k] = async (...a) => { await wait(LAT * (0.5 + Math.random())); return f(...a); };
+  });
 
   /* screenshot helpers: ?demo=converting|done|error */
   api._demo = function (kind) {

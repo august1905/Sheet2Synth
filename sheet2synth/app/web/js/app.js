@@ -1,5 +1,10 @@
 /* Sheet2Synth desktop front end. Talks to Python through pywebview's js_api
-   (sheet2synth/app/api.py) or, with ?mock=1 / file://, to js/mock.js. */
+   (sheet2synth/app/api.py) or, with ?mock=1 / file://, to js/mock.js.
+
+   Speed rules this file follows: the UI answers a click in the same frame (tabs, menus and
+   modals switch instantly, actions show their effect before the backend answers when that is
+   safe); nothing animates unless it is changing; the library is a keyed list that only
+   touches rows whose data changed; one bridge call to poll_job at a time. */
 (function () {
   'use strict';
   const $ = (s, r) => (r || document).querySelector(s);
@@ -12,9 +17,12 @@
     get(k, d) { try { const v = localStorage.getItem('s2s.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
     set(k, v) { try { localStorage.setItem('s2s.' + k, JSON.stringify(v)); } catch (e) { /* private mode */ } }
   };
+  const setText = (el, v) => { v = String(v); if (el && el.textContent !== v) el.textContent = v; };
+  const idle = f => (window.requestIdleCallback ? requestIdleCallback(f, { timeout: 2500 }) : setTimeout(f, 300));
 
   /* ================================================================ API */
-  let backend = null;
+  let backend = null, backendReady = null;
+  const backendP = new Promise(r => { backendReady = r; });
   function whenPywebview() {
     return new Promise(res => {
       if (window.pywebview && window.pywebview.api) return res(window.pywebview.api);
@@ -24,6 +32,7 @@
   }
   async function api(name, ...args) {
     try {
+      if (!backend) await backendP;
       const fn = backend && backend[name];
       if (!fn) throw new Error('API not available: ' + name);
       return await fn.apply(backend, args);
@@ -33,14 +42,20 @@
       return null;
     }
   }
+  // a pressed button stays visibly busy until its backend call answers
+  async function busy(btn, p) {
+    if (btn) btn.classList.add('is-busy');
+    try { return await p; } finally { if (btn) btn.classList.remove('is-busy'); }
+  }
 
   /* ============================================================ helpers */
   const MAJ = { '-7': 'C\u266D', '-6': 'G\u266D', '-5': 'D\u266D', '-4': 'A\u266D', '-3': 'E\u266D', '-2': 'B\u266D', '-1': 'F', 0: 'C', 1: 'G', 2: 'D', 3: 'A', 4: 'E', 5: 'B', 6: 'F\u266F', 7: 'C\u266F' };
-  const MIN = { '-7': 'A\u266D', '-6': 'E\u266D', '-5': 'B\u266D', '-4': 'F', '-3': 'C', '-2': 'G', '-1': 'D', 0: 'A', 1: 'E', 2: 'B', 3: 'F\u266F', 4: 'C\u266F', 5: 'G\u266F', 6: 'D\u266F', 7: 'A\u266F' };
   const keyName = f => (f === null || f === undefined || MAJ[f] === undefined) ? null : MAJ[f] + ' major';
   const fmtDur = s => { if (s == null || isNaN(s)) return null; s = Math.round(s); const h = (s / 3600) | 0, m = ((s % 3600) / 60) | 0, x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
   const fmtLong = s => { s = Math.round(s || 0); const h = (s / 3600) | 0, m = Math.round((s % 3600) / 60); return h ? `${h} h ${m} min` : `${m} min`; };
   const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  const dfThisYear = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+  const dfOlder = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
   function relDate(iso) {
     if (!iso) return '';
     const d = new Date(iso), diff = (d - Date.now()) / 1000, a = Math.abs(diff);
@@ -48,15 +63,8 @@
     if (a < 3600) return rtf.format(Math.round(diff / 60), 'minute');
     if (a < 86400) return rtf.format(Math.round(diff / 3600), 'hour');
     if (a < 86400 * 7) return rtf.format(Math.round(diff / 86400), 'day');
-    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+    return (d.getFullYear() === new Date().getFullYear() ? dfThisYear : dfOlder).format(d);
   }
-  const quality = s => {
-    // share of sheet notes whose timing came straight from the audio
-    const a = s.align || {};
-    if (typeof a.matched_pct === 'number') return a.matched_pct / 100;
-    if (a.matched && a.score_notes) return a.matched / a.score_notes;
-    return null;
-  };
   const ytId = u => { const m = /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/.exec(u || ''); return m ? m[1] : null; };
   const KIND_RX = { video: /\.(mp4|mkv|webm|mov|avi|m4v|wmv|flv|mpg|mpeg)$/i, pdf: /\.pdf$/i, image: /\.(png|jpe?g|tiff?|bmp|webp)$/i,
     musicxml: /\.(musicxml|xml|mxl)$/i, midi: /\.midi?$/i, audio: /\.(mp3|wav|m4a|flac|ogg|opus|aac)$/i };
@@ -72,21 +80,47 @@
     return String(p.reduce((a, b) => a * 60 + b, 0));
   }
 
+  // after the next paint; a hidden or minimised window doesn't paint, so never wait long
+  const afterPaint = () => new Promise(r => {
+    let done = false;
+    const go = () => { if (!done) { done = true; setTimeout(r, 0); } };
+    requestAnimationFrame(go);
+    setTimeout(go, 80);
+  });
+
   /* ============================================================== state */
-  const S = { tab: 'convert', songs: [], fullscreen: false, defaultOut: '', job: null, jobCursor: 0, pollTimer: 0,
-    filter: 'all', sort: store.get('sort', 'new'), q: '', source: { kind: null }, current: null, player: null, prevJobState: null };
+  const S = { tab: null, songs: [], fullscreen: false, defaultOut: '', job: null, jobCursor: 0,
+    filter: 'all', sort: store.get('sort', 'new'), q: '', source: { kind: null }, current: null, player: null, prevJobState: null,
+    skip: {}, alignOff: {} };
+
+  /* ======================================================= colour scheme */
+  const schemeMQ = window.matchMedia ? matchMedia('(prefers-color-scheme: light)') : null;
+  function applyScheme(v) {
+    document.documentElement.setAttribute('data-scheme', v);
+    const b = $('#scheme-btn');
+    $('use', b).setAttribute('href', v === 'light' ? '#i-moon' : '#i-sun');
+    b.title = v === 'light' ? 'Evening colours (ebony)' : 'Daylight colours (paper)';
+  }
+  applyScheme(document.documentElement.getAttribute('data-scheme') === 'light' ? 'light' : 'dark');
+  $('#scheme-btn').onclick = () => {
+    const next = document.documentElement.getAttribute('data-scheme') === 'light' ? 'dark' : 'light';
+    store.set('scheme', next); applyScheme(next);
+  };
+  if (schemeMQ && schemeMQ.addEventListener) schemeMQ.addEventListener('change', e => { if (!store.get('scheme', null)) applyScheme(e.matches ? 'light' : 'dark'); });
 
   /* ============================================================== toasts */
   function toast(msg, kind, action) {
+    const box = $('#toasts');
+    while (box.childElementCount >= 4) box.firstElementChild.remove();
     const t = document.createElement('div');
     t.className = 'toast ' + (kind || '');
-    t.innerHTML = `<span class="t-ico">${icon(kind === 'bad' ? 'alert' : kind === 'good' ? 'check' : 'sparkles')}</span><span class="t-msg">${esc(msg)}</span>`;
+    t.innerHTML = `<span class="t-ico">${icon(kind === 'bad' ? 'alert' : kind === 'good' ? 'check' : 'music')}</span><span class="t-msg">${esc(msg)}</span>`;
+    const close = () => { t.classList.add('out'); setTimeout(() => t.remove(), 130); };
     if (action) {
       const b = document.createElement('button'); b.textContent = action.label;
       b.onclick = () => { action.run(); close(); }; t.appendChild(b);
     }
-    $('#toasts').appendChild(t);
-    const close = () => { t.classList.add('out'); setTimeout(() => t.remove(), 350); };
+    box.appendChild(t);
     setTimeout(close, action ? 6500 : 3800);
   }
 
@@ -97,67 +131,51 @@
       root.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
         <div class="m-ico">${icon(iconName || 'trash')}</div><h3>${esc(title)}</h3><p>${esc(body)}</p>
         ${path ? `<code>${esc(path)}</code>` : ''}
-        <div class="m-actions"><button class="btn ghost" data-r="0">Cancel</button>
+        <div class="m-actions"><button class="btn" data-r="0">Cancel</button>
         <button class="btn ${danger ? 'danger' : 'primary'}" data-r="1">${esc(ok || 'OK')}</button></div></div>`;
-      root.hidden = false; root.classList.remove('closing');
-      const done = v => { root.classList.add('closing'); setTimeout(() => { root.hidden = true; root.innerHTML = ''; }, 240); S.modal = null; res(v); };
+      root.hidden = false;
+      const done = v => { root.hidden = true; root.innerHTML = ''; S.modal = null; res(v); };
       S.modal = () => done(false);
       root.onclick = e => { if (e.target === root) done(false); const b = e.target.closest('[data-r]'); if (b) done(b.dataset.r === '1'); };
-      setTimeout(() => $('[data-r="1"]', root).focus(), 50);
+      $('[data-r="1"]', root).focus({ preventScroll: true });
     });
   }
 
   /* ================================================================ menu */
   function openMenu(anchor, items) {
     const m = $('#menu');
+    if (S.menu) { const same = S.menuAnchor === anchor; S.menu(); if (same) return; }
+    S.menuAnchor = anchor;
     m.innerHTML = items.map((it, i) => it === '-' ? '<hr>' :
       `<button data-i="${i}" class="${it.danger ? 'danger' : ''}" ${it.disabled ? 'disabled' : ''}>${icon(it.icon)}${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
     m.hidden = false;
     const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
-    let x = r.right - mw, y = r.bottom + 8, oy = 'top';
+    let x = r.right - mw, y = r.bottom + 6;
     if (x < 12) x = 12;
-    if (y + mh > innerHeight - 12) { y = r.top - mh - 8; oy = 'bottom'; }
-    m.style.left = x + 'px'; m.style.top = y + 'px'; m.style.setProperty('--ox', oy + ' right');
+    if (y + mh > innerHeight - 12) y = Math.max(12, r.top - mh - 6);
+    m.style.left = x + 'px'; m.style.top = y + 'px';
     anchor.classList.add('open');
-    m.style.animation = 'none'; void m.offsetWidth; m.style.animation = '';
-    S.menu = () => { m.hidden = true; anchor.classList.remove('open'); S.menu = null; };
+    S.menu = () => { m.hidden = true; anchor.classList.remove('open'); S.menu = null; S.menuAnchor = null; };
     m.onclick = e => { const b = e.target.closest('[data-i]'); if (!b) return; const it = items[+b.dataset.i]; S.menu && S.menu(); it.run(); };
   }
   document.addEventListener('pointerdown', e => { if (S.menu && !e.target.closest('#menu') && !e.target.closest('.more-btn')) S.menu(); }, true);
 
   /* ================================================================ tabs */
   const TABS = ['convert', 'library', 'player'];
-  function moveIndicator() {
-    const b = $(`.tab[data-tab="${S.tab}"]`), ind = $('#tab-indicator');
-    if (!b) return;
-    ind.style.width = b.offsetWidth + 'px';
-    ind.style.transform = `translateX(${b.offsetLeft}px)`;
-  }
-  function setTab(tab, opts) {
+  function setTab(tab) {
     if (!TABS.includes(tab)) tab = 'convert';
     const prev = S.tab;
-    $$('.tab').forEach(b => { b.classList.toggle('on', b.dataset.tab === tab); b.setAttribute('aria-selected', b.dataset.tab === tab); });
-    S.tab = tab; moveIndicator();
-    const from = $(`.view[data-view="${prev}"]`), to = $(`.view[data-view="${tab}"]`);
-    const back = TABS.indexOf(tab) < TABS.indexOf(prev);
-    if (from !== to && !(opts && opts.instant)) {
-      from.classList.remove('active', 'enter', 'from-left');
-      from.classList.add('leave'); if (back) from.classList.add('to-right');
-      setTimeout(() => from.classList.remove('leave', 'to-right'), 330);
-      to.classList.remove('leave', 'to-right');
-      to.classList.add('active', 'enter'); to.classList.toggle('from-left', back);
-      setTimeout(() => to.classList.remove('enter', 'from-left'), 650);
-    } else {
-      $$('.view').forEach(v => v.classList.toggle('active', v === to));
-    }
+    S.tab = tab;
+    $$('.tab').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-selected', on); });
+    $$('.view').forEach(v => v.classList.toggle('active', v.dataset.view === tab));
     if (prev === 'player' && tab !== 'player' && S.player && S.player.pause) { try { S.player.pause(); } catch (e) { /* ignore */ } }
     if (tab === 'library') renderLibrary();
     if (tab === 'player' && !S.current) renderPlayerEmpty();
-    if (tab === 'player' && S.player && S.player.focus) setTimeout(() => S.player && S.player.focus(), 60);
+    if (tab === 'player' && S.player && S.player.focus) requestAnimationFrame(() => S.player && S.tab === 'player' && S.player.focus());
     updateJobPill();
+    kickProgress();
   }
   $('#tabs').addEventListener('click', e => { const b = e.target.closest('.tab'); if (b) setTab(b.dataset.tab); });
-  addEventListener('resize', moveIndicator);
 
   /* ====================================================== window chrome */
   $('.win-ctrls').addEventListener('click', async e => {
@@ -191,22 +209,30 @@
 
   const src = $('#source'), cmd = $('#command');
   let srcTimer = 0, srcSeq = 0;
-  src.addEventListener('input', () => { clearTimeout(srcTimer); srcTimer = setTimeout(detectSource, 220); });
+  src.addEventListener('input', () => {
+    // the cheap visual part right away, the lookups once typing pauses
+    const v = src.value.trim();
+    cmd.classList.toggle('has-source', !!v);
+    $('#convert-compose').classList.toggle('compact', !!v);
+    clearTimeout(srcTimer); srcTimer = setTimeout(detectSource, 200);
+  });
   src.addEventListener('paste', () => setTimeout(detectSource, 0));
 
   function thumbHTML(kind, id) {
-    if (kind === 'yt') return `${icon('youtube')}<img alt="" src="https://i.ytimg.com/vi/${id}/maxresdefault.jpg" onerror="if(!this.dataset.f){this.dataset.f=1;this.src='https://i.ytimg.com/vi/${id}/hqdefault.jpg'}else{this.remove()}">`;
+    if (kind === 'yt') return `${icon('youtube')}<img alt="" decoding="async" src="https://i.ytimg.com/vi/${id}/maxresdefault.jpg" onerror="if(!this.dataset.f){this.dataset.f=1;this.src='https://i.ytimg.com/vi/${id}/hqdefault.jpg'}else{this.remove()}">`;
     if (kind && KIND_ICON[kind]) return icon(KIND_ICON[kind]);
     return icon(kind === 'file' ? 'film' : 'link');
   }
   async function detectSource() {
+    clearTimeout(srcTimer);
     const v = src.value.trim(), seq = ++srcSeq;
     const card = $('#source-card'), id = ytId(v);
     cmd.classList.toggle('has-source', !!v);
     cmd.classList.toggle('is-yt', !!id);
     const fk = !id && v && isVideoPath(v) ? (fileKind(v) || 'video') : null;
     cmd.classList.toggle('is-file', !!fk);
-    $('#command-icon').innerHTML = icon(id ? 'youtube' : fk ? (KIND_ICON[fk] || 'film') : 'link');
+    const ic = id ? 'youtube' : fk ? (KIND_ICON[fk] || 'film') : 'link';
+    if (S.cmdIcon !== ic) { S.cmdIcon = ic; $('#command-icon').innerHTML = icon(ic); }
     $('#convert-compose').classList.toggle('compact', !!v);
     if (S.moreFor !== v) { S.more = []; S.moreFor = null; }
     const sheet = SHEET_KINDS.includes(fk);
@@ -215,7 +241,7 @@
     $('#opt-title').placeholder = 'From the ' + (sheet ? 'file' : 'video');
     if (!v) { card.hidden = true; S.source = { kind: null }; return; }
     if (id) {
-      if (S.source.id === id) return;
+      if (S.source.id === id && !card.hidden) return;
       S.source = { kind: 'yt', id, title: null };
       showSourceCard('yt', id, null, 'YouTube');
       const info = await api('youtube_info', v);
@@ -245,7 +271,7 @@
       $('#source-sub').textContent = bits.join(' \u00B7 ') + ' \u00B7 ' + v;
       if (fi.title) $('#opt-title').placeholder = fi.title;
       if (fi.thumb && /^data:image\/jpeg;base64,/.test(fi.thumb)) {   // the video's frame / the first page
-        $('#source-thumb').innerHTML = `${icon(KIND_ICON[fk] || 'film')}<img alt="" class="${SHEET_KINDS.includes(fk) ? 'page' : ''}" src="${fi.thumb}">`;
+        $('#source-thumb').innerHTML = `${icon(KIND_ICON[fk] || 'film')}<img alt="" decoding="async" class="${SHEET_KINDS.includes(fk) ? 'page' : ''}" src="${fi.thumb}">`;
       }
     } else if (/^https?:\/\//i.test(v)) {
       S.source = { kind: 'url' };
@@ -256,14 +282,13 @@
     }
   }
   function showSourceCard(kind, id, title, label) {
-    const card = $('#source-card');
     $('#source-thumb').innerHTML = thumbHTML(kind, id);
     const k = $('#source-kind');
     k.className = 'source-kind' + (kind === 'yt' ? '' : ' file') + (SHEET_KINDS.includes(kind) ? ' sheet' : '');
     k.innerHTML = icon(kind === 'yt' ? 'youtube' : KIND_ICON[kind] || (kind === 'file' ? 'film' : 'link')) + esc(label);
     $('#source-title').innerHTML = title ? esc(title) : '<span class="skeleton"></span>';
     $('#source-sub').innerHTML = title ? '' : '<span class="skeleton" style="width:30%"></span>';
-    if (card.hidden) { card.hidden = false; card.style.animation = 'none'; void card.offsetWidth; card.style.animation = ''; }
+    $('#source-card').hidden = false;
   }
   $('#source-clear').onclick = () => { src.value = ''; $('#opt-recording').value = ''; detectSource(); recInfo(); src.focus(); };
   function setSourceFiles(paths) {
@@ -277,17 +302,18 @@
     if (rec) { $('#opt-recording').value = rec; recInfo(); }
     detectSource();
   }
-  $('#browse-video').onclick = async () => {
-    const r = backend && backend.pick_source ? await api('pick_source') : await api('pick_video');
+  $('#browse-video').onclick = async e => {
+    const r = await busy(e.currentTarget, backend && backend.pick_source ? api('pick_source') : api('pick_video'));
     if (r) setSourceFiles(Array.isArray(r) ? r : [r]);
   };
-  // the performance to follow (sheet-music sources): its timing, dynamics and pedal
+  // the performance to follow (sheet-music sources): its tempo, dynamics and pedal
   const recIn = $('#opt-recording');
+  const REC_NOTE = 'Optional. With one, the MIDI takes its tempo, dynamics and pedal from it; without one, it plays at the score\u2019s tempo.';
   let recTimer = 0, recSeq = 0;
   async function recInfo() {
     const v = recIn.value.trim(), seq = ++recSeq, note = $('#rec-note'), yid = ytId(v);
     $('#rec-card').classList.toggle('has-rec', !!v);
-    if (!v) { note.textContent = 'Optional. With one, the MIDI plays with its timing, dynamics and pedal; without one, at the score\u2019s tempo.'; return; }
+    if (!v) { note.textContent = REC_NOTE; return; }
     if (yid) {
       note.textContent = 'YouTube recording';
       const info = await api('youtube_info', v);
@@ -301,9 +327,9 @@
       note.textContent = fi && fi.exists ? `${fk === 'video' ? 'Video' : 'Audio'} file \u00B7 ${(fi.size / 1048576).toFixed(1)} MB` + (fi.duration ? ' \u00B7 ' + fmtDur(fi.duration) : '') : 'File not found';
     }
   }
-  recIn.addEventListener('input', () => { clearTimeout(recTimer); recTimer = setTimeout(recInfo, 250); });
+  recIn.addEventListener('input', () => { $('#rec-card').classList.toggle('has-rec', !!recIn.value.trim()); clearTimeout(recTimer); recTimer = setTimeout(recInfo, 250); });
   recIn.addEventListener('paste', () => setTimeout(recInfo, 0));
-  $('#pick-recording').onclick = async () => { const p = await api('pick_recording'); if (p) { recIn.value = p; recInfo(); } };
+  $('#pick-recording').onclick = async e => { const p = await busy(e.currentTarget, api('pick_recording')); if (p) { recIn.value = p; recInfo(); } };
   $('#rec-clear').onclick = () => { recIn.value = ''; recInfo(); };
 
   // fine-tune panel
@@ -318,9 +344,10 @@
   swing.addEventListener('input', () => { swingUI(); tuneSummary(); });
   ['#opt-key', '#opt-time', '#opt-bpm', '#opt-start', '#opt-end', '#opt-align', '#opt-guitar', '#opt-title'].forEach(s => $(s).addEventListener('input', tuneSummary));
   $('#opt-align').addEventListener('change', () => store.set('align', $('#opt-align').checked));
-  $('#opt-guitar').addEventListener('change', () => store.set('guitar', $('#opt-guitar').checked));
+  // guitar tab is off unless chosen: a new key, so the old default stored under 'guitar' is ignored
+  $('#opt-guitar').addEventListener('change', () => store.set('guitarTab', $('#opt-guitar').checked));
   $('#opt-out').addEventListener('change', () => store.set('out', $('#opt-out').value.trim()));
-  $('#pick-out').onclick = async () => { const p = await api('pick_folder', $('#opt-out').value); if (p) { $('#opt-out').value = p; store.set('out', p); } };
+  $('#pick-out').onclick = async e => { const p = await busy(e.currentTarget, api('pick_folder', $('#opt-out').value)); if (p) { $('#opt-out').value = p; store.set('out', p); } };
   function tuneSummary() {
     const c = [];
     const k = $('#opt-key').value; if (k) c.push('Key ' + k.replace('b', '\u266D').replace('#', '\u266F'));
@@ -329,10 +356,9 @@
     if (+swing.value > 0.5) c.push('Swing ' + (+swing.value).toFixed(2));
     const st = $('#opt-start').value.trim(), en = $('#opt-end').value.trim();
     if (st || en) c.push((st || '0:00') + ' \u2192 ' + (en || 'end'));
-    if (!$('#opt-align').checked) c.push('No audio alignment');
-    if (!$('#opt-guitar').checked) c.push('No guitar tab');
-    $('#tune-summary').innerHTML = (c.length ? c : ['Everything automatic']).map((x, i) =>
-      `<span class="chip ${c.length ? 'accent' : ''}" style="animation-delay:${i * 40}ms">${esc(x)}</span>`).join('');
+    if (!$('#opt-align').checked) c.push('Score tempo, no recording');
+    if ($('#opt-guitar').checked) c.push('Guitar tab');
+    $('#tune-summary').innerHTML = (c.length ? c : ['Everything automatic']).map(x => `<span class="chip ${c.length ? 'accent' : ''}">${esc(x)}</span>`).join('');
   }
 
   cmd.addEventListener('submit', async e => {
@@ -352,100 +378,286 @@
     };
     if (sheet) { opts.start = ''; opts.end = ''; }
     if (MOCK) opts._yt = S.source.kind === 'yt' ? { id: S.source.id, title: S.source.title } : null;
+    // stages that cannot run: no recording to follow -> nothing to listen to or align
+    const skip = [];
+    if (!opts.align || (sheet && !opts.recording)) skip.push('transcribe', 'align');
     const btn = $('#convert-btn'); btn.disabled = true;
-    S.alignOff = S.alignOff || {};
+    // optimistic: the run screen appears at once; the backend fills it in when it answers
+    const optimistic = !(S.job && S.job.state === 'running');
+    const prevJob = S.job;
+    S.runThumb = S.source.kind === 'yt' ? S.source.id : null;
+    S.runSheet = sheet;
+    if (optimistic) {
+      S.skip.pending = skip;
+      const name = opts.title || (sheet || S.source.kind === 'file' ? v.split(/[\\/]/).pop().replace(/\.[^.]+$/, '') : 'New song');
+      beginJob({ id: 'pending', kind: 'convert', title: name, state: 'running', stage: 'download', frac: 0, detail: 'Starting\u2026',
+        stages: {}, elapsed: 0, logs: [], cursor: 0 }, { pending: true });
+    }
     const r = await api('start_convert', opts);
     btn.disabled = false;
-    if (!r || !r.ok) { shake(); toast((r && r.error) || 'Could not start.', 'bad'); return; }
+    if (!r || !r.ok) {
+      if (optimistic) { dropPending(prevJob); backToCompose(); }
+      shake(); toast((r && r.error) || 'Could not start.', 'bad'); return;
+    }
     if (r.queued) {   // a song is converting: this one waits in line
+      if (optimistic) { dropPending(null); startPolling(); }   // follow the job the backend is running
       const q = r.queue[r.queue.length - 1];
-      toast(`Queued: ${q.title}` + (r.queued > 1 ? ` (${r.queued} waiting)` : ' — starts after this one'), 'good');
+      toast(`Queued: ${q.title}` + (r.queued > 1 ? ` (${r.queued} waiting)` : ' \u2014 starts after this one'), 'good');
       src.value = ''; recIn.value = ''; detectSource(); recInfo(); renderQueue(r.queue); showRun();
       return;
     }
-    S.runThumb = S.source.kind === 'yt' ? S.source.id : null;
-    S.runSheet = sheet;
+    S.skip[r.job.id] = skip;
     if (opts.align === false) S.alignOff[r.job.id] = true;   // unaligned on purpose: no warning
     beginJob(r.job);
   });
-  function shake() { cmd.classList.remove('shake'); void cmd.offsetWidth; cmd.classList.add('shake'); }
+  function dropPending(prevJob) {
+    stopPolling(); clearInterval(clockTimer); clearTimeout(P.timer);
+    S.job = prevJob; S.jobCursor = 0;
+    if (!prevJob) { P.job = null; P.id = null; }
+    updateJobPill();
+  }
+  function shake() { cmd.classList.add('shake'); setTimeout(() => cmd.classList.remove('shake'), 900); }
 
   /* ---------------------------------------------------------- job / run */
+  // A programme of movements. w: share of the overall bar; secs: a first guess of how long
+  // the stage takes (refined from the job's own pace once it has made some progress).
   const STAGES = [
-    { k: 'download', label: 'Download', icon: 'download', w: 8 },
-    { k: 'frames', label: 'Frames', icon: 'frames', w: 14 },
-    { k: 'omr', label: 'Read score', icon: 'eye', w: 30 },
-    { k: 'transcribe', label: 'Listen', icon: 'wave', w: 20 },
-    { k: 'align', label: 'Align', icon: 'target', w: 18 },
-    { k: 'write', label: 'Write', icon: 'write', w: 10 },
-    { k: 'done', label: 'Done', icon: 'flag', w: 0 }
+    { k: 'download', n: 'I', label: 'Download', sub: 'the video and its recording', w: 8, secs: 25 },
+    { k: 'frames', n: 'II', label: 'Frames', sub: 'find every system of the score', w: 14, secs: 40 },
+    { k: 'omr', n: 'III', label: 'Read the score', sub: 'Audiveris reads it bar by bar', w: 30, secs: 150 },
+    { k: 'transcribe', n: 'IV', label: 'Listen', sub: 'hear every note of the performance', w: 20, secs: 80 },
+    { k: 'align', n: 'V', label: 'Align', sub: 'take the tempo from the recording', w: 18, secs: 50 },
+    { k: 'write', n: 'VI', label: 'Write', sub: 'MIDI, score, tab and player', w: 10, secs: 15 },
+    { k: 'done', n: '', label: 'Fine', sub: 'ready to play', w: 0, secs: 0 }
   ];
-  $('#timeline').innerHTML = STAGES.map((s, i) => `<li class="stage" data-stage="${s.k}" style="animation-delay:${i * 60}ms">
-    <div class="node"><svg class="ring" viewBox="0 0 78 78"><circle class="ring-bg" cx="39" cy="39" r="36"/><circle class="ring-fg" cx="39" cy="39" r="36" pathLength="100"/></svg>
-    ${icon(s.icon, 'ico')}${icon('check', 'tick')}</div>
-    <span class="stage-label">${s.label}</span><span class="stage-val"></span></li>`).join('');
+  const SHEET_LABELS = { download: ['Load', 'the sheet music'], frames: ['Pages', 'find every system on the pages'] };
+  $('#timeline').innerHTML = STAGES.map(s => `<li class="stage" data-stage="${s.k}">
+    <span class="mv-num">${s.n ? s.n + '.' : ''}</span>
+    <span class="mv-name"><span class="stage-label">${s.label}${s.k === 'done' ? '<span class="smufl fine-bar" aria-hidden="true">\uE032</span>' : ''}</span><i class="mv-sub">${s.sub}</i></span>
+    <span class="mv-lead"></span><span class="stage-val"></span><span class="mv-bar"></span></li>`).join('');
+  const stageEls = {};
+  STAGES.forEach(s => { const li = $(`.stage[data-stage="${s.k}"]`); stageEls[s.k] = { li, val: $('.stage-val', li), bar: $('.mv-bar', li), cls: '' }; });
+  const stageIdx = k => STAGES.findIndex(s => s.k === k);
+  const stageLabel = k => (STAGES.find(s => s.k === k) || { label: 'Working' }).label;
+  const skipped = (job, k) => (S.skip[job.id] || []).includes(k) ||
+    (job.kind === 'realign' && ['download', 'frames', 'omr'].includes(k)) ||
+    (job.state === 'done' && k !== 'done' && !(job.stages[k] > 0));
 
-  function overallPct(job) {
-    let tot = 0, got = 0;
-    for (const s of STAGES) {
-      if (!s.w || isSkipped(job, s.k)) continue;
-      tot += s.w; got += s.w * Math.min(1, job.stages[s.k] || 0);
-    }
-    return job.state === 'done' ? 100 : tot ? Math.min(99, got / tot * 100) : 0;
+  /* ----------------------------------------------------- smooth progress
+     The backend reports each stage's fraction (some finely, some only at start and end).
+     The display never goes backwards, eases towards new values, and inside a quiet stage creeps
+     forward with time at the job's own pace, slowing as it nears the next report it can expect
+     (never past it). It is computed 5 times a second while a job runs (nothing runs otherwise);
+     between ticks the compositor glides the bars (short linear transform transitions), so the
+     motion is continuous without any per-frame work on the main thread. */
+  const TICK = 200;
+  const P = { id: null, st: {}, disp: {}, tgt: {}, timer: 0, last: 0, shown: {}, eta: 0 };
+  const clamp01 = x => Math.max(0, Math.min(1, +x || 0));
+  function resetProgress(job) {
+    P.id = job.id; P.st = {}; P.disp = {}; P.tgt = {}; P.shown = {}; P.eta = 0; P.job = job; P.o = 0; P.last = 0;
+    STAGES.forEach(s => { P.disp[s.k] = 0; P.tgt[s.k] = 0; });
   }
-  const isSkipped = (job, k) => job.state === 'done' && (job.stages[k] || 0) === 0 && k !== 'done';
+  function ingest(job) {
+    if (P.id !== job.id) resetProgress(job);
+    const now = performance.now(), cur = Math.max(0, stageIdx(job.stage));
+    P.job = job;
+    STAGES.forEach((s, i) => {
+      let f = clamp01(job.stages && job.stages[s.k]);
+      if (job.state === 'done' || i < cur) f = 1;          // earlier stages are complete (or were skipped)
+      let st = P.st[s.k];
+      if (!st) st = P.st[s.k] = { r: f, t: now, r0: f, t0: now, n: 0, active: false };
+      else if (f > st.r + 1e-6) { if (st.active) st.n++; st.r = f; st.t = now; }   // never lower
+      if (i === cur && !st.active) { st.active = true; st.r0 = st.r; st.t0 = now; st.t = now; st.n = 0; }
+    });
+    P.cur = cur;
+    P.elapsed = +job.elapsed || 0; P.elapsedAt = now;
+    kickProgress();
+  }
+  // expected seconds for stage s: the job's own pace once it has some, else the first guess
+  function stageSecs(s) {
+    const w = totalWeight(P.job), done = overallFrac(P.tgt);
+    const el = (P.elapsed || 0) + (performance.now() - (P.elapsedAt || performance.now())) / 1000;
+    if (done > 0.08 && el > 5) return Math.max(8, Math.min(900, el / done * (s.w / w)));
+    return s.secs;
+  }
+  function stageTarget(s, i, now) {
+    const st = P.st[s.k], job = P.job;
+    if (!st) return 0;
+    let r = st.r;
+    if (job.state !== 'running' || i !== P.cur || r >= 1 || skipped(job, s.k)) return Math.max(P.tgt[s.k] || 0, r);
+    // creep: speed from this stage's own reports when it has given some, else from the pace
+    const step = st.n ? (st.r - st.r0) / st.n : 0;
+    const maxLead = step ? Math.min(0.9 * step, 0.92 * (1 - r)) : 0.9 * (1 - r);
+    const speed = st.n && st.t > st.t0 ? (st.r - st.r0) / ((st.t - st.t0) / 1000) : 1 / stageSecs(s);
+    const dt = (now - st.t) / 1000;
+    const lead = maxLead > 0 ? maxLead * (1 - Math.exp(-speed * dt / maxLead)) : 0;
+    return Math.max(P.tgt[s.k] || 0, r + lead);
+  }
+  function totalWeight(job) { let w = 0; for (const s of STAGES) if (s.w && !(job && skipped(job, s.k) && job.state !== 'done')) w += s.w; return w || 1; }
+  function overallFrac(vals) {
+    const job = P.job; if (!job) return 0;
+    let got = 0;
+    for (const s of STAGES) if (s.w && !(skipped(job, s.k) && job.state !== 'done')) got += s.w * (vals[s.k] || 0);
+    return got / totalWeight(job);
+  }
+  function kickProgress() {
+    if (P.timer || !P.job || document.hidden) return;
+    P.timer = setTimeout(progressTick, 0);
+  }
+  function progressTick() {
+    P.timer = 0;
+    const job = P.job; if (!job || document.hidden) return;
+    const now = performance.now(), dt = Math.min(0.5, P.last ? (now - P.last) / 1000 : TICK / 1000);
+    P.last = now;
+    const k = 1 - Math.exp(-dt / 0.3);
+    let moving = false;
+    STAGES.forEach((s, i) => {
+      const t = P.tgt[s.k] = stageTarget(s, i, now);
+      let d = P.disp[s.k];
+      // ease in, but at least 1 % of the stage per tick so it lands instead of crawling the last pixels
+      if (t > d) { d += Math.max((t - d) * k, Math.min(t - d, 0.01)); if (t - d < 0.001) d = t; else moving = true; }
+      P.disp[s.k] = d;
+    });
+    let o = overallFrac(P.disp);
+    if (job.state === 'running') o = Math.min(o, 0.99);
+    P.o = Math.max(P.o || 0, o);
+    renderProgress(P.o);
+    if (moving || job.state === 'running') P.timer = setTimeout(progressTick, TICK);
+  }
+  // put a bar somewhere without gliding there (a new job starts empty, not by sliding back)
+  function jumpBar(el, f) {
+    el.style.transition = 'none'; el.style.transform = `scaleX(${f})`;
+    void el.offsetWidth; el.style.transition = '';
+  }
+  const PEL = { run: $('#convert-run'), fill: $('#overall-fill'), pct: $('#overall-pct'), pill: $('#job-pill'),
+    pillPct: $('#job-pill-pct'), ring: $('#job-pill .ring-fg') };
+  function renderProgress(o) {
+    const sh = P.shown, job = P.job;
+    const pct = job.state === 'done' && o > 0.995 ? 100 : Math.floor(o * 100);
+    if (S.tab === 'convert' && !PEL.run.hidden) {
+      // only visible changes are written (half a pixel of a ~500 px bar), on composited layers
+      if (Math.abs((sh.o ?? -1) - o) > 0.0005 || (o >= 0.999 && sh.o !== o)) { PEL.fill.style.transform = `scaleX(${o.toFixed(4)})`; sh.o = o; }
+      if (sh.pct !== pct) { PEL.pct.textContent = pct; sh.pct = pct; }
+      const s = STAGES[P.cur];
+      if (s && job.state === 'running') {
+        const d = P.disp[s.k], e = stageEls[s.k], v = Math.floor(d * 100);
+        if (sh.barK !== s.k) { jumpBar(e.bar, 0); sh.barK = s.k; sh.bar = 0; }
+        if (Math.abs(sh.bar - d) > 0.0005) { e.bar.style.transform = `scaleX(${d.toFixed(4)})`; sh.bar = d; }
+        if (sh.val !== v || sh.valK !== s.k) { e.val.textContent = v + ' %'; sh.val = v; sh.valK = s.k; }
+      }
+    }
+    if (!PEL.pill.hidden && sh.pill !== pct) {
+      sh.pill = pct;
+      PEL.pillPct.textContent = pct + '%';
+      PEL.ring.style.strokeDashoffset = 100 - pct;
+    }
+  }
+  // elapsed time and the estimate of what is left: once a second, not every frame
+  let clockTimer = 0;
+  function tickClock() {
+    const job = P.job;
+    if (!job) return;
+    const el = job.state === 'running' ? (P.elapsed || 0) + (performance.now() - (P.elapsedAt || performance.now())) / 1000 : (job.elapsed || 0);
+    setText($('#run-elapsed'), fmtDur(el));
+    let eta;
+    if (job.state !== 'running') eta = job.state === 'done' ? 'all movements complete' : 'stopped';
+    else {
+      const p = P.o || 0;
+      if (p > 0.06 && el > 4) {
+        const left = el * (1 - p) / p;
+        P.eta = P.eta ? P.eta * 0.85 + left * 0.15 : left;
+        eta = P.eta < 50 ? 'under a minute left' : 'about ' + Math.max(1, Math.round(P.eta / 60)) + ' min left';
+      } else eta = 'estimating\u2026';
+    }
+    setText($('#run-eta'), eta);
+  }
+  function startClock() { clearInterval(clockTimer); tickClock(); clockTimer = setInterval(tickClock, 1000); }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (pollOn) schedulePoll(0);   // back from another window: fresh numbers at once
+    kickProgress(); tickClock();
+  });
 
   function beginJob(job, opts) {
+    opts = opts || {};
+    if (job.id !== 'pending' && S.skip.pending && P.id === 'pending') { S.skip[job.id] = S.skip[job.id] || S.skip.pending; }
+    if (job.id !== 'pending') delete S.skip.pending;
     S.job = job; S.jobCursor = 0; S.prevJobState = 'running'; S.ended = null; S.queueNext = null;
-    $('#busy-note').hidden = true; refreshQueue();
-    $('#log').innerHTML = ''; $('#console').open = false;
+    $('#busy-note').hidden = true;
+    if (!opts.pending) refreshQueue();
+    $('#log').textContent = ''; setText($('#log-count'), '0 lines'); $('#console').open = false;
     $('#convert-compose').hidden = true;
     const run = $('#convert-run'); run.hidden = false; run.classList.remove('finished', 'failed');
-    run.style.animation = 'none'; void run.offsetWidth; run.style.animation = '';
-    $('#done-card').hidden = true; $('#error-card').hidden = true; $('#cancel-btn').hidden = false; $('#cancel-btn').disabled = false;
-    $('#cancel-btn').innerHTML = icon('stop') + 'Cancel';
+    $('#done-card').hidden = true; $('#error-card').hidden = true;
+    const cb = $('#cancel-btn'); cb.hidden = false; cb.disabled = !!opts.pending; cb.innerHTML = icon('stop') + 'Cancel';
     const rs = job.kind !== 'convert' && S.songs.find(x => x.id === job.song_id);
-    $('#run-thumb').innerHTML = S.runThumb ? thumbHTML('yt', S.runThumb)
-      : (rs && rs.thumb_url) || job._thumb ? `<img class="sheet-inv" alt="" src="${esc((rs && rs.thumb_url) || job._thumb)}">` : icon(job.kind === 'realign' ? 'target' : 'film');
-    $$('.stage').forEach(li => { li.className = 'stage'; li.style.setProperty('--fill', 0); });
+    const thumb = S.runThumb ? 'yt:' + S.runThumb : (rs && rs.thumb_url) || job._thumb || 'ico:' + job.kind;
+    if (S.runThumbShown !== thumb) {
+      S.runThumbShown = thumb;
+      $('#run-thumb').innerHTML = S.runThumb ? thumbHTML('yt', S.runThumb)
+        : (rs && rs.thumb_url) || job._thumb ? `<img class="sheet-inv" alt="" decoding="async" src="${esc((rs && rs.thumb_url) || job._thumb)}">` : '<span class="smufl plate-clef" aria-hidden="true"></span>';
+    }
+    STAGES.forEach(s => { const e = stageEls[s.k]; e.li.className = 'stage'; e.cls = ''; e.val.textContent = ''; jumpBar(e.bar, 0); });
+    jumpBar(PEL.fill, 0);
     const sheetRun = job.kind === 'convert' && S.runSheet;   // sheet music: no video frames to read
-    $('.stage[data-stage="download"] .stage-label').textContent = sheetRun ? 'Load' : 'Download';
-    $('.stage[data-stage="frames"] .stage-label').textContent = sheetRun ? 'Pages' : 'Frames';
-    if (S.tab !== 'convert' && job.kind !== 'realign' && !(opts && opts.stay)) setTab('convert');   // a queued start never pulls you off another tab
+    for (const k of ['download', 'frames']) {
+      const li = stageEls[k].li, base = STAGES[stageIdx(k)];
+      setText($('.stage-label', li), sheetRun ? SHEET_LABELS[k][0] : base.label);
+      setText($('.mv-sub', li), sheetRun ? SHEET_LABELS[k][1] : base.sub);
+    }
+    if (S.tab !== 'convert' && job.kind !== 'realign' && !opts.stay) setTab('convert');   // a queued start never pulls you off another tab
+    resetProgress(job);
     renderJob(job);
-    startPolling();
+    startClock();
+    if (!opts.pending) startPolling(); else stopPolling();
   }
-  function startPolling() {
-    clearInterval(S.pollTimer);
-    S.pollTimer = setInterval(async () => {
-      const j = await (backend && backend.poll_job ? backend.poll_job(S.jobCursor, S.job && S.job.id) : null);
-      if (!j) return;
-      if (S.ended === j.id) {   // finished and shown: follow the queue to the next song
-        if (j.latest && j.latest !== j.id) {
-          if (Date.now() < (S.nextAt || 0)) return;   // let the result show first
-          const nj = await backend.poll_job(0);
-          if (nj && nj.id !== j.id && nj.state === 'running') {
-            S.runThumb = ytId(S.queueNext && S.queueNext.source || '');
-            toast('Next up: ' + nj.title, '');
-            beginJob(nj, { stay: true });
-          }
-        } else if (!S.queueNext) clearInterval(S.pollTimer);
-        return;
-      }
-      appendLogs(j.logs || []); S.jobCursor = j.cursor;
-      S.job = j; renderJob(j);
-      if (j.state !== 'running') {
-        S.ended = j.id; onJobEnd(j);
-        const q = await api('queue') || [];
-        S.queueNext = q[0] || (j.latest && j.latest !== j.id ? { source: '' } : null);
-        S.nextAt = Date.now() + 2600;
-        renderQueue(q);
-      }
-    }, 180);
+
+  // one poll_job call at a time, scheduled after the previous one answered: a slow bridge
+  // (the worker busy in Python) can delay the numbers but never piles calls up or reorders them
+  let pollOn = false, pollBusy = false, pollTimer = 0, pollGen = 0;
+  const POLL_MS = 250, POLL_HIDDEN_MS = 1500;
+  const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(undefined), ms))]);
+  function startPolling() { pollOn = true; pollGen++; schedulePoll(0); }
+  function stopPolling() { pollOn = false; pollGen++; clearTimeout(pollTimer); }
+  function schedulePoll(ms) { clearTimeout(pollTimer); if (pollOn) pollTimer = setTimeout(pollOnce, ms); }
+  async function pollOnce() {
+    if (pollBusy || !pollOn) return;
+    pollBusy = true;
+    const t0 = performance.now(), gen = pollGen;
+    let j = null;
+    try { j = await withTimeout(backend && backend.poll_job ? backend.poll_job(S.jobCursor, S.job && S.job.id) : null, 10000); } catch (e) { j = null; }
+    // an answer about a job we no longer show (a new one started meanwhile) is dropped
+    try { if (j && pollOn && gen === pollGen) await handlePoll(j); } catch (e) { console.error(e); }
+    pollBusy = false;
+    schedulePoll(document.hidden ? POLL_HIDDEN_MS : Math.max(60, POLL_MS - (performance.now() - t0)));
+  }
+  async function handlePoll(j) {
+    if (S.ended === j.id) {   // finished and shown: follow the queue to the next song
+      if (j.latest && j.latest !== j.id) {
+        if (Date.now() < (S.nextAt || 0)) return;   // let the result show first
+        const nj = await backend.poll_job(0);
+        if (nj && nj.id !== j.id && nj.state === 'running') {
+          S.runThumb = ytId(S.queueNext && S.queueNext.source || '');
+          toast('Next up: ' + nj.title, '');
+          beginJob(nj, { stay: true });
+        }
+      } else if (!S.queueNext) stopPolling();
+      return;
+    }
+    appendLogs(j.logs || []); S.jobCursor = j.cursor;
+    S.job = j; renderJob(j);
+    if (j.state !== 'running') {
+      S.ended = j.id; onJobEnd(j);
+      const q = await api('queue') || [];
+      S.queueNext = q[0] || (j.latest && j.latest !== j.id ? { source: '' } : null);
+      S.nextAt = Date.now() + 2600;
+      renderQueue(q);
+    }
   }
   function appendLogs(lines) {
     if (!lines.length) return;
-    const pre = $('#log'), atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    const pre = $('#log'), open = $('#console').open;
+    const atBottom = !open || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
     const frag = document.createDocumentFragment();
     for (const ln of lines) {
       const sp = document.createElement('span'); sp.textContent = ln || ' ';
@@ -456,60 +668,53 @@
     }
     pre.appendChild(frag);
     while (pre.childElementCount > 3000) pre.firstChild.remove();
-    if (atBottom) pre.scrollTop = pre.scrollHeight;
-    $('#log-count').textContent = pre.childElementCount + ' lines';
+    if (open && atBottom) pre.scrollTop = pre.scrollHeight;
+    setText($('#log-count'), pre.childElementCount + ' lines');
   }
+  const RUN_LABEL = { done: 'Finished', error: 'Failed', cancelled: 'Cancelled' };
   function renderJob(j) {
-    const run = $('#convert-run'), pct = overallPct(j);
+    ingest(j);
+    const run = $('#convert-run');
+    const label = j.state === 'running' ? ({ realign: 'Re-aligning', reconvert: 'Re-converting' }[j.kind] || (j.id === 'pending' ? 'Starting' : 'Now converting')) : RUN_LABEL[j.state] || j.state;
     const stateEl = $('#run-state');
-    const label = { running: { realign: 'Re-aligning', reconvert: 'Re-converting' }[j.kind] || 'Converting', done: 'Finished', error: 'Failed', cancelled: 'Cancelled' }[j.state] || j.state;
-    stateEl.className = 'run-state ' + j.state;
-    stateEl.innerHTML = `<span class="pulse-dot"></span>${label}`;
-    $('#run-name').textContent = j.title || 'New song';
-    $('#run-elapsed').textContent = fmtDur(j.elapsed || 0);
-    const p = pct / 100;
-    $('#run-eta').textContent = j.state !== 'running' ? (j.state === 'done' ? 'all stages complete' : 'stopped')
-      : p > 0.06 ? 'about ' + fmtDur(Math.max(1, (j.elapsed || 0) * (1 - p) / p)) + ' left' : 'estimating\u2026';
-    FX.countTo($('#overall-pct'), pct);
-    $('#overall-fill').style.width = pct + '%';
-    $('#overall-detail').textContent = j.state === 'error' ? (j.error || 'Something went wrong') : (j.detail || stageLabel(j.stage) + '\u2026');
+    if (stateEl.dataset.s !== j.state) { stateEl.className = 'run-state ' + j.state; stateEl.dataset.s = j.state; }
+    setText(stateEl, label);
+    setText($('#run-name'), j.title || 'New song');
+    setText($('#overall-detail'), j.state === 'error' ? (j.error || 'Something went wrong') : (j.detail || stageLabel(j.stage) + '\u2026'));
     run.classList.toggle('finished', j.state === 'done');
     run.classList.toggle('failed', j.state === 'error' || j.state === 'cancelled');
-    const curIdx = STAGES.findIndex(s => s.k === j.stage);
+    const curIdx = stageIdx(j.stage);
     STAGES.forEach((s, i) => {
-      const li = $(`.stage[data-stage="${s.k}"]`), f = Math.min(1, j.stages[s.k] || 0);
-      const done = f >= 1 || (j.state === 'done') || (i < curIdx && f > 0);
-      const skipped = !done && i < curIdx && f === 0 || isSkipped(j, s.k);
-      const active = j.state === 'running' && i === curIdx && !done;
+      const e = stageEls[s.k], f = Math.min(1, (j.stages && j.stages[s.k]) || 0);
+      const skip = skipped(j, s.k) || (j.state !== 'done' && i < curIdx && f === 0);
+      const done = !skip && (f >= 1 || j.state === 'done' || i < curIdx);
+      const active = j.state === 'running' && i === curIdx && !done && !skip;
       const failed = (j.state === 'error' || j.state === 'cancelled') && i === curIdx;
-      li.classList.toggle('done', done && !skipped);
-      li.classList.toggle('active', active);
-      li.classList.toggle('failed', failed);
-      li.classList.toggle('skipped', skipped);
-      li.style.setProperty('--fill', done || skipped ? 1 : 0);
-      $('.ring-fg', li).style.strokeDashoffset = 100 - (active ? f * 100 : 0);
-      $('.stage-val', li).textContent = skipped ? 'Skipped' : done ? 'Done' : active ? Math.round(f * 100) + '%' : failed ? 'Stopped' : '';
+      const cls = 'stage' + (done ? ' done' : '') + (active ? ' active' : '') + (failed ? ' failed' : '') + (skip ? ' skipped' : '');
+      if (e.cls !== cls) { e.li.className = cls; e.cls = cls; }
+      if (!active) setText(e.val, skip ? '\u2014' : done ? (s.k === 'done' ? '' : 'Done') : failed ? 'Stopped' : '');
     });
+    if (j.state !== 'running') { P.shown.bar = -1; tickClock(); }
     updateJobPill();
   }
-  const stageLabel = k => (STAGES.find(s => s.k === k) || { label: 'Working' }).label;
 
   async function onJobEnd(j) {
     $('#cancel-btn').hidden = true;
+    midiCache.clear();   // a re-align / re-convert rewrote synthesia.mid
+    clearInterval(clockTimer); tickClock();
     if (j.state === 'done') {
       if (j.kind !== 'realign') {
         $('#done-card').hidden = false;
         const s = j.result || {};
         $('#done-title').textContent = j.kind === 'reconvert' ? 'Re-converted' : 'Your MIDI is ready';
-        $('#done-sub').textContent = (s.title || j.title) + ' is in your library.' + (s.aligned === false && !(S.alignOff && S.alignOff[j.id])
-          ? ' It could not be aligned to the audio (no usable audio track), so its timing is the sheet’s even grid.' : '');
-        $('#done-stats').innerHTML = songChips(s, true);
+        $('#done-sub').textContent = (s.title || j.title) + ' is in your library.' + (s.aligned === false && !S.alignOff[j.id]
+          ? ' It could not follow the recording (no usable audio track), so it plays at the score\u2019s tempo.' : '');
+        $('#done-stats').innerHTML = songChips(s, true) + followChip(s);
         S.doneSong = s;
       } else {
         toast('Re-aligned: ' + (j.title || 'song'), 'good');
         backToCompose();   // a re-align has no done card: don't leave Convert on a dead end
       }
-      if (S.prevJobState === 'running') FX.confetti();
       await refreshLibrary(j.song_id);
       if (j.kind !== 'realign' && j.result && S.prevJobState === 'running') {
         setTimeout(() => { if (S.tab === 'convert' && S.job === j && !S.queueNext) openSong(j.result.id); }, 2400);
@@ -525,25 +730,30 @@
     S.prevJobState = j.state;
     updateJobPill();
   }
-  $('#cancel-btn').onclick = async () => { const b = $('#cancel-btn'); b.disabled = true; b.innerHTML = '<span class="spinner" style="width:16px;height:16px;border-width:2px"></span>Cancelling'; await api('cancel_job'); };
+  $('#cancel-btn').onclick = async () => {
+    const b = $('#cancel-btn'); b.disabled = true;
+    b.innerHTML = icon('stop') + 'Cancelling\u2026';   // shown at once; the job stops at its next checkpoint
+    await api('cancel_job');
+  };
   const backToCompose = () => {
-    $('#convert-run').hidden = true; const c = $('#convert-compose'); c.hidden = false; c.style.animation = 'rise-blur .7s var(--s2s-ease) both';
+    $('#convert-run').hidden = true; $('#convert-compose').hidden = false;
     $('#busy-note').hidden = !(S.job && S.job.state === 'running');
   };
-  function showRun() { $('#convert-compose').hidden = true; $('#busy-note').hidden = true; const r = $('#convert-run'); r.hidden = false; }
-  $('#queue-add').onclick = () => { backToCompose(); setTimeout(() => src.focus(), 80); };
+  function showRun() { $('#convert-compose').hidden = true; $('#busy-note').hidden = true; $('#convert-run').hidden = false; P.shown = {}; kickProgress(); }
+  $('#queue-add').onclick = () => { backToCompose(); src.focus(); };
   $('#busy-back').onclick = showRun;
   function renderQueue(list) {
     const q = list || [], box = $('#queue');
     box.hidden = !q.length;
-    $('#queue-items').innerHTML = q.map((x, i) => `<span class="queue-item" data-q="${esc(x.id)}"><i>${i + 1}</i><b title="${esc(x.source)}">${esc(x.title)}</b><button type="button" aria-label="Remove from queue">${icon('close')}</button></span>`).join('');
+    $('#queue-items').innerHTML = q.map((x, i) => `<span class="queue-item" data-q="${esc(x.id)}"><i>${i + 1}.</i><b title="${esc(x.source)}">${esc(x.title)}</b><button type="button" aria-label="Remove from queue">${icon('close')}</button></span>`).join('');
   }
   async function refreshQueue() { renderQueue(await api('queue') || []); }
   $('#queue-items').addEventListener('click', async e => {
     const b = e.target.closest('button'), it = e.target.closest('.queue-item');
     if (!b || !it) return;
+    it.hidden = true;   // gone at once; back if the backend says no
     const r = await api('unqueue', it.dataset.q);
-    if (r) { renderQueue(r.queue); toast('Removed from the queue'); }
+    if (r) { renderQueue(r.queue); toast('Removed from the queue'); } else it.hidden = false;
   });
   $('#error-back').onclick = backToCompose;
   $('#error-retry').onclick = () => {
@@ -554,19 +764,17 @@
   };
   $('#done-again').onclick = () => { src.value = ''; detectSource(); backToCompose(); src.focus(); };
   $('#done-play').onclick = () => S.doneSong && openSong(S.doneSong.id);
-  $('#done-synthesia').onclick = () => S.doneSong && act('open_midi', S.doneSong.id, 'Opening in Synthesia');
-  $('#done-folder').onclick = () => S.doneSong && act('open_folder', S.doneSong.id);
+  $('#done-synthesia').onclick = e => S.doneSong && act('open_midi', S.doneSong.id, 'Opening in Synthesia', e.currentTarget);
+  $('#done-folder').onclick = e => S.doneSong && act('open_folder', S.doneSong.id, null, e.currentTarget);
   $('#log-copy').onclick = e => { e.preventDefault(); e.stopPropagation(); navigator.clipboard && navigator.clipboard.writeText($('#log').innerText).then(() => toast('Log copied', 'good')); };
 
   function updateJobPill() {
     const j = S.job, pill = $('#job-pill');
-    const show = j && j.state === 'running' && S.tab !== 'convert';
-    pill.hidden = !show;
+    const show = !!(j && j.state === 'running' && S.tab !== 'convert');
+    if (pill.hidden === show) { pill.hidden = !show; P.shown.pill = -1; }
     if (!show) return;
-    const pct = overallPct(j);
-    $('#job-pill-pct').textContent = Math.round(pct) + '%';
-    $('#job-pill-stage').textContent = stageLabel(j.stage);
-    $('.ring-fg', pill).style.strokeDashoffset = 100 - pct;
+    setText($('#job-pill-stage'), j.id === 'pending' ? 'Starting' : stageLabel(j.stage));
+    if (P.job) renderProgress(P.o || 0);
   }
   $('#job-pill').onclick = () => setTab('convert');
 
@@ -576,32 +784,32 @@
     if (list) setSongs(list, flashId);
   }
   function setSongs(list, flashId) {
-    const before = S.songs.length;
-    S.songs = list;
-    const c = $('#lib-count');
-    c.textContent = list.length;
-    if (list.length > before && before) { c.classList.add('bump'); setTimeout(() => c.classList.remove('bump'), 500); }
-    S.flash = flashId || null;
-    if (S.tab === 'library') renderLibrary();
+    S.songs = list; S.loaded = true;
+    setText($('#lib-count'), list.length);
+    if (flashId) S.flash = flashId;
+    if (S.tab === 'library') renderLibrary(); else prewarmLibrary();
+    if (S.tab === 'player' && !S.current) renderPlayerEmpty();   // its "recently transcribed" list
     if (S.current) { const cur = list.find(s => s.id === S.current.id); if (cur) S.current = cur; }
   }
+  // printed like a programme line: 3:32 · ♩ = 177 · G major · 4/4
   function songChips(s, big) {
     const c = [];
-    const d = fmtDur(s.duration); if (d) c.push(`<span class="chip">${icon('clock')}${d}</span>`);
-    if (s.bpm) c.push(`<span class="chip">${icon('metronome')}${Math.round(s.bpm)} BPM</span>`);
-    const k = keyName(s.key_fifths); if (k) c.push(`<span class="chip">${icon('music')}${k}</span>`);
+    const d = fmtDur(s.duration); if (d) c.push(`<span class="chip">${d}</span>`);
+    if (s.bpm) c.push(`<span class="chip" title="Tempo"><span class="smufl met" aria-hidden="true">\uECA5</span>\u2009= ${Math.round(s.bpm)}</span>`);
+    const k = keyName(s.key_fifths); if (k) c.push(`<span class="chip">${k}</span>`);
     if (s.time) c.push(`<span class="chip">${s.time[0]}/${s.time[1]}</span>`);
     if (big && s.notes) c.push(`<span class="chip">${s.notes.toLocaleString()} notes</span>`);
-    const q = quality(s);
-    if (big && s.aligned) c.push(`<span class="chip good">${icon('target')}Aligned${q != null ? ' ' + Math.round(q * 100) + '%' : ''}</span>`);
     const SRC = { pdf: 'PDF', image: s.pages > 1 ? s.pages + ' pages' : 'Image', musicxml: 'MusicXML', midi: 'MIDI' };
-    if (big && SRC[s.source_kind]) c.push(`<span class="chip">${icon(KIND_ICON[s.source_kind] || 'score')}${SRC[s.source_kind]}${s.source_kind === 'pdf' && s.pages ? ' · ' + s.pages + ' p.' : ''}</span>`);
-    if (big && s.recording) c.push(`<span class="chip">${icon('wave')}Recording</span>`);
+    if (big && SRC[s.source_kind]) c.push(`<span class="chip">${SRC[s.source_kind]}${s.source_kind === 'pdf' && s.pages ? ', ' + s.pages + ' pp.' : ''}</span>`);
     return c.join('');
   }
+  // what the timing comes from, in words (no match percentages: they mean nothing to a player)
+  const followChip = s => s.aligned
+    ? '<span class="chip label good" title="Tempo, dynamics and pedal follow the recording">Follows the recording</span>'
+    : '<span class="chip label plain" title="Played at the score\u2019s own tempo">Score tempo</span>';
   function filtered() {
     const q = S.q.toLowerCase();
-    let l = S.songs.filter(s => (S.filter === 'all' || (S.filter === 'aligned' && s.aligned) || (S.filter === 'attention' && s.missing)) &&
+    const l = S.songs.filter(s => (S.filter === 'all' || (S.filter === 'aligned' && s.aligned) || (S.filter === 'attention' && s.missing)) &&
       (!q || (s.title || '').toLowerCase().includes(q) || (keyName(s.key_fifths) || '').toLowerCase().includes(q) || (s.path || '').toLowerCase().includes(q)));
     const by = {
       new: (a, b) => (b.created || b.added || '').localeCompare(a.created || a.added || ''),
@@ -612,45 +820,84 @@
     }[S.sort];
     return l.sort(by);
   }
+  // keyed rows: a row is rebuilt only when what it shows changed; filtering, searching and
+  // sorting just hide and move rows
+  const rows = new Map();
+  const tpl = document.createElement('template');
+  function rowSig(s, rel) {
+    return [s.title, s.missing, rel, s.measures, s.duration, s.bpm, s.key_fifths, s.time && s.time.join('/'),
+      s.aligned, s.thumb_url, s.youtube_id, !!(s.isNew || S.flash === s.id)].join('\u0001');
+  }
+  // build the library while the user is elsewhere and nothing else is going on, and let the
+  // browser lay it out then (reading a size inside the skipped view does that), so opening the
+  // Library tab costs a repaint
+  let prewarmTimer = 0;
+  function prewarmLibrary() {
+    clearTimeout(prewarmTimer);
+    prewarmTimer = setTimeout(() => idle(() => { if (S.tab !== 'library') { renderLibrary(); void $('#lib-grid').offsetHeight; } }), 60);
+  }
   function renderLibrary() {
+    if (!S.loaded) { setText($('#lib-summary'), 'Opening the library…'); return; }
     const grid = $('#lib-grid'), list = filtered();
+    grid.classList.toggle('big', S.songs.length > 150);
     const total = S.songs.reduce((a, s) => a + (s.duration || 0), 0), al = S.songs.filter(s => s.aligned).length, miss = S.songs.filter(s => s.missing).length;
-    $('#lib-summary').textContent = S.songs.length ? `${S.songs.length} song${S.songs.length === 1 ? '' : 's'} \u00B7 ${fmtLong(total)} of music \u00B7 ${al} aligned${miss ? ` \u00B7 ${miss} missing` : ''}` : 'Nothing here yet';
-    $('[data-filter="attention"]').textContent = 'Missing' + (miss ? ` (${miss})` : '');
+    setText($('#lib-summary'), S.songs.length ? `${S.songs.length} song${S.songs.length === 1 ? '' : 's'} \u00B7 ${fmtLong(total)} of music \u00B7 ${al} follow${al === 1 ? 's' : ''} a recording${miss ? ` \u00B7 ${miss} missing` : ''}` : 'Nothing here yet');
+    setText($('[data-filter="attention"]'), 'Missing' + (miss ? ` (${miss})` : ''));
     const empty = $('#lib-empty');
     empty.hidden = list.length > 0;
     if (!list.length) {
-      $('#lib-empty-title').textContent = S.songs.length ? 'No matches' : 'No songs yet';
-      $('#lib-empty-sub').textContent = S.songs.length ? 'Try a different search or filter.' : 'Everything you convert lands here, ready to play.';
+      setText($('#lib-empty-title'), S.songs.length ? 'No matches' : 'No songs yet');
+      setText($('#lib-empty-sub'), S.songs.length ? 'Try a different search or filter.' : 'Everything you convert lands here, ready to play.');
       $('#lib-empty-go').hidden = !!S.songs.length;
     }
-    grid.innerHTML = list.map((s, i) => cardHTML(s, i)).join('');
-    $$('.card', grid).forEach(el => FX.tilt(el, 6));
+    // drop rows of songs that left the library
+    const ids = new Set(S.songs.map(s => s.id));
+    for (const [id, r] of rows) if (!ids.has(id)) { r.el.remove(); rows.delete(id); }
+    // build or rebuild rows (all new ones parsed in one go)
+    const build = [];
+    for (const s of list) {
+      const rel = s.missing ? '' : relDate(s.created || s.added), r = rows.get(s.id), sig = rowSig(s, rel);
+      if (!r || r.sig !== sig) build.push([s, sig, rel]);
+    }
+    if (build.length) {
+      tpl.innerHTML = build.map(([s, , rel]) => cardHTML(s, rel)).join('');
+      const els = Array.from(tpl.content.children);
+      build.forEach(([s, sig], i) => {
+        const old = rows.get(s.id), el = els[i];
+        if (old) old.el.replaceWith(el);
+        rows.set(s.id, { el, sig });
+      });
+    }
+    // order and visibility
+    const want = new Set();
+    let cur = grid.firstElementChild;
+    for (const s of list) {
+      const el = rows.get(s.id).el;
+      want.add(el);
+      if (el.hidden) el.hidden = false;
+      if (el === cur) { cur = cur.nextElementSibling; continue; }
+      grid.insertBefore(el, cur);
+    }
+    for (const r of rows.values()) if (!want.has(r.el) && !r.el.hidden) r.el.hidden = true;
     S.flash = null;
   }
-  function cardHTML(s, i) {
-    const q = quality(s);
-    const img = s.thumb_url ? `<img class="sheet" alt="" loading="lazy" src="${esc(s.thumb_url)}" onerror="this.remove()">`
-      : s.youtube_id ? `<img class="photo" alt="" loading="lazy" src="https://i.ytimg.com/vi/${s.youtube_id}/hqdefault.jpg" onerror="this.remove()">` : '';
+  function cardHTML(s, rel) {
+    const img = s.thumb_url ? `<img class="sheet" alt="" loading="lazy" decoding="async" src="${esc(s.thumb_url)}" onerror="this.remove()">`
+      : s.youtube_id ? `<img class="photo" alt="" loading="lazy" decoding="async" src="https://i.ytimg.com/vi/${s.youtube_id}/mqdefault.jpg" onerror="this.remove()">` : '';
     const badges = [];
-    if (s.missing) badges.push(`<span class="badge missing">${icon('unlink')}Missing</span>`);
-    else if (s.isNew || S.flash === s.id) badges.push(`<span class="badge new">${icon('sparkles')}New</span>`);
-    if (s.aligned && !s.missing) badges.push(`<span class="badge aligned" title="Onset match within 50 ms">${icon('target')}Aligned${q != null ? ` ${Math.round(q * 100)}% <span class="q"><i style="width:${Math.round(q * 100)}%"></i></span>` : ''}</span>`);
+    if (s.missing) badges.push('<span class="badge missing">Missing</span>');
+    else if (s.isNew || S.flash === s.id) badges.push('<span class="badge new">New</span>');
     const actions = s.missing
-      ? `<button class="act primary" data-a="relink">${icon('relink')}Relink\u2026</button><button class="act" data-a="remove">${icon('remove')}Remove</button>`
-      : `<button class="act primary" data-a="play">${icon('play')}Play</button><button class="act" data-a="synthesia" title="Open synthesia.mid in its default app">${icon('keys')}Synthesia</button><button class="act" data-a="folder" title="Open folder">${icon('folder')}Folder</button>`;
-    return `<article class="card${s.missing ? ' missing' : ''}${S.flash === s.id ? ' flash' : ''}" data-id="${esc(s.id)}" style="--i:${Math.min(i, 14)}" tabindex="0">
-      <div class="thumb">${img}<div class="tint"></div><div class="fade"></div>
-        <div class="badges">${badges.join('')}</div>
-        <button class="more-btn" data-a="more" title="More">${icon('more')}</button>
-        ${s.missing ? '' : `<button class="play-fab" data-a="play" title="Play">${icon('play')}</button>`}
-      </div>
+      ? `<button class="act primary" data-a="relink">${icon('relink')}<span>Relink\u2026</span></button><button class="act" data-a="remove">${icon('remove')}<span>Remove</span></button>`
+      : `<button class="act primary" data-a="play">${icon('play')}<span>Play</span></button><button class="act" data-a="synthesia" title="Open synthesia.mid in its default app">${icon('keys')}<span>Synthesia</span></button><button class="act" data-a="folder" title="Open folder">${icon('folder')}<span>Folder</span></button>`;
+    return `<article class="card${s.missing ? ' missing' : ''}${S.flash === s.id ? ' flash' : ''}" data-id="${esc(s.id)}" tabindex="0" role="listitem">
+      <div class="thumb">${img}</div>
       <div class="card-body">
-        <h3 class="card-title" title="${esc(s.title)}">${esc(s.title)}</h3>
-        <p class="card-sub">${esc(s.missing ? 'Folder not found' : relDate(s.created || s.added))}${s.measures && !s.missing ? `<span class="dotsep"></span>${s.measures} bars` : ''}</p>
-        <div class="chips">${songChips(s)}</div>
-        <div class="card-actions">${actions}</div>
-      </div></article>`;
+        <h3 class="card-title" title="${esc(s.title)}">${badges.join('')}${esc(s.title)}</h3>
+        <p class="card-sub">${esc(s.missing ? 'Folder not found' : rel)}${s.measures && !s.missing ? `<span class="dotsep">\u00B7</span>${s.measures} bars` : ''}</p>
+        <div class="chips">${songChips(s)}${s.missing ? '' : followChip(s)}</div>
+      </div>
+      <div class="card-actions">${actions}<button class="more-btn" data-a="more" title="More">${icon('more')}</button></div></article>`;
   }
   $('#lib-grid').addEventListener('click', e => {
     const card = e.target.closest('.card'); if (!card) return;
@@ -660,14 +907,21 @@
     e.stopPropagation();
     ({
       play: () => openSong(s.id),
-      synthesia: () => act('open_midi', s.id, 'Opening in Synthesia'),
-      folder: () => act('open_folder', s.id),
+      synthesia: () => act('open_midi', s.id, 'Opening in Synthesia', b),
+      folder: () => act('open_folder', s.id, null, b),
       relink: () => relink(s),
       remove: () => removeSong(s),
       more: () => openMenu(b, songMenu(s))
     })[a]();
   });
   $('#lib-grid').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.classList.contains('card')) e.target.click(); });
+  // hovering a row fetches its MIDI, so Play opens without waiting for the disk
+  let hoverTimer = 0;
+  $('#lib-grid').addEventListener('pointerover', e => {
+    const card = e.target.closest('.card'); if (!card || card.dataset.pf) return;
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => { card.dataset.pf = 1; prefetchMidi(S.songs.find(x => x.id === card.dataset.id)); }, 120);
+  });
   function songMenu(s) {
     const has = k => s.files && s.files[k];
     if (s.missing) return [
@@ -676,39 +930,37 @@
     return [
       { icon: 'play', label: 'Play in app', run: () => openSong(s.id) },
       { icon: 'keys', label: 'Open in Synthesia', hint: '.mid', run: () => act('open_midi', s.id, 'Opening in Synthesia') },
-      { icon: 'score', label: 'Open score', hint: 'MusicXML', disabled: !has('score'), run: () => act('open_score', s.id) },
-      { icon: 'external', label: 'Open standalone player', disabled: !has('player'), run: () => act('open_player_html', s.id) },
+      { icon: 'score', label: 'Open score', hint: 'MusicXML', disabled: !has('score'), run: () => act('open_score', s.id, 'Opening the score') },
+      { icon: 'external', label: 'Open standalone player', disabled: !has('player'), run: () => act('open_player_html', s.id, 'Opening the player') },
       { icon: 'folder', label: 'Open folder', run: () => act('open_folder', s.id) },
-      { icon: 'target', label: 'Re-align to audio', hint: s.can_realign ? '' : 'needs audio', disabled: !s.can_realign, run: () => realign(s) },
-      { icon: 'refresh', label: 'Re-convert from video…', hint: s.can_reconvert ? '' : 'no source', disabled: !s.can_reconvert, run: () => reconvert(s) },
+      { icon: 'target', label: 'Re-align to the recording', hint: s.can_realign ? '' : 'needs audio', disabled: !s.can_realign, run: () => realign(s) },
+      { icon: 'refresh', label: 'Re-convert from video\u2026', hint: s.can_reconvert ? '' : 'no source', disabled: !s.can_reconvert, run: () => reconvert(s) },
       '-',
       { icon: 'remove', label: 'Remove from library', run: () => removeSong(s) },
       { icon: 'trash', label: 'Move to Recycle Bin\u2026', danger: true, run: () => trashSong(s) }];
   }
-  async function act(name, id, msg) {
-    const r = await api(name, id);
+  // feedback first (a toast, or the button marked busy), then the backend call
+  async function act(name, id, msg, btn) {
+    if (msg) toast(msg);
+    const r = await busy(btn, api(name, id));
     if (r && r.ok === false) toast(r.error || 'Could not open that.', 'bad');
-    else if (msg) toast(msg);
   }
-  function animateOut(id) {
-    const el = $(`.card[data-id="${CSS.escape(id)}"]`);
-    if (el) el.classList.add('leaving');
-    return new Promise(r => setTimeout(r, el ? 420 : 0));
-  }
+  function hideRow(id, on) { const r = rows.get(id); if (r) r.el.hidden = on !== false; }
   async function removeSong(s) {
-    await animateOut(s.id);
+    hideRow(s.id);
     const r = await api('remove_song', s.id);
-    if (!r || !r.ok) return toast('Could not remove it.', 'bad');
+    if (!r || !r.ok) { hideRow(s.id, false); return toast('Could not remove it.', 'bad'); }
     if (S.current && S.current.id === s.id) closeSong();
-    await refreshLibrary();
+    S.songs = S.songs.filter(x => x.id !== s.id); setText($('#lib-count'), S.songs.length);
+    refreshLibrary();
     toast('Removed from library (files kept)', '', s.missing ? null : { label: 'Undo', run: async () => { const x = await api('add_folder', s.path); if (x && x.ok) refreshLibrary(x.song.id); } });
   }
   async function trashSong(s) {
     const ok = await confirmModal({ title: `Move \u201C${s.title}\u201D to the Recycle Bin?`, body: 'The whole song folder \u2014 MIDI, score, tab, audio and work files \u2014 goes to the Recycle Bin. You can restore it from there.', path: s.path, ok: 'Move to Recycle Bin', danger: true });
     if (!ok) return;
+    hideRow(s.id);
     const r = await api('trash_song', s.id);
-    if (!r || !r.ok) return toast((r && r.error) || 'Could not move it to the Recycle Bin.', 'bad');
-    await animateOut(s.id);
+    if (!r || !r.ok) { hideRow(s.id, false); return toast((r && r.error) || 'Could not move it to the Recycle Bin.', 'bad'); }
     if (S.current && S.current.id === s.id) closeSong();
     await refreshLibrary();
     toast('Moved to the Recycle Bin', 'good');
@@ -720,28 +972,28 @@
     await refreshLibrary(r.song.id); toast('Relinked', 'good');
   }
   async function reconvert(s, confirmed) {
-    if (!confirmed && !await confirmModal({ title: `Re-convert “${s.title}”?`, body: 'Reads the sheet music from the video again with the latest Sheet2Synth and re-aligns it to the audio. This takes a few minutes. When the new version is ready it replaces this one, and the current version goes to the Recycle Bin.', path: s.path, ok: 'Re-convert', iconName: 'refresh' })) return;
+    if (!confirmed && !await confirmModal({ title: `Re-convert \u201C${s.title}\u201D?`, body: 'Reads the sheet music from the video again with the latest Sheet2Synth and follows the recording again. This takes a few minutes. When the new version is ready it replaces this one, and the current version goes to the Recycle Bin.', path: s.path, ok: 'Re-convert', iconName: 'refresh' })) return;
     if (S.current && S.current.id === s.id) closeSong();   // release its files before the swap
     const r = await api('start_reconvert', s.id);
     if (!r || !r.ok) return toast((r && r.error) || 'Could not re-convert.', 'bad');
-    S.runThumb = s.youtube_id || null; beginJob(r.job);
+    S.runThumb = s.youtube_id || null; S.runSheet = false; beginJob(r.job);
   }
   async function realign(s) {
+    toast('Re-aligning \u201C' + s.title + '\u201D', '');
     const r = await api('start_realign', s.id);
     if (!r || !r.ok) return toast((r && r.error) || 'Could not re-align.', 'bad');
-    S.runThumb = null; beginJob(r.job);
-    toast('Re-aligning \u201C' + s.title + '\u201D', '');
+    S.runThumb = null; S.runSheet = false; beginJob(r.job);
   }
   $('#lib-search').addEventListener('input', e => { S.q = e.target.value.trim(); renderLibrary(); });
   $('#lib-filter').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; S.filter = b.dataset.filter; $$('#lib-filter button').forEach(x => x.classList.toggle('on', x === b)); renderLibrary(); });
   $('#lib-sort').value = S.sort;
   $('#lib-sort').addEventListener('change', e => { S.sort = e.target.value; store.set('sort', S.sort); renderLibrary(); });
-  $('#lib-rescan').onclick = async e => { const b = e.currentTarget; b.classList.remove('spin'); void b.offsetWidth; b.classList.add('spin'); const l = await api('rescan'); if (l) { setSongs(l); renderLibrary(); toast('Library up to date', 'good'); } };
-  $('#lib-add').onclick = async () => { const r = await api('add_folder'); if (r && r.ok) { await refreshLibrary(r.song.id); toast('Added to library', 'good'); } else if (r && r.error) toast(r.error, 'bad'); };
-  $('#lib-empty-go').onclick = () => { setTab('convert'); setTimeout(() => src.focus(), 300); };
+  $('#lib-rescan').onclick = async e => { const l = await busy(e.currentTarget, api('rescan')); if (l) { setSongs(l); toast('Library up to date', 'good'); } };
+  $('#lib-add').onclick = async e => { const r = await busy(e.currentTarget, api('add_folder')); if (r && r.ok) { await refreshLibrary(r.song.id); toast('Added to library', 'good'); } else if (r && r.error) toast(r.error, 'bad'); };
+  $('#lib-empty-go').onclick = () => { setTab('convert'); src.focus(); };
 
   /* ============================================================= PLAYER */
-  let playerLib = null, rainFx = null;
+  let playerLib = null;
   function loadPlayerLib() {
     if (window.S2SPlayer) return Promise.resolve(true);
     if (playerLib) return playerLib;
@@ -756,6 +1008,19 @@
     }).then(ok => { if (!ok) playerLib = null; return ok; });
     return playerLib;
   }
+  // MIDI bytes by song id: fetched on hover, used by Play (a few, most recent kept)
+  const midiCache = new Map();
+  function prefetchMidi(s) {
+    if (!s || s.missing || MOCK || !s.midi_url) return null;
+    let p = midiCache.get(s.id);
+    if (!p) {
+      p = fetch(s.midi_url).then(r => { if (!r.ok) throw new Error('MIDI not found (' + r.status + ')'); return r.arrayBuffer(); });
+      p.catch(() => midiCache.delete(s.id));
+      midiCache.set(s.id, p);
+      while (midiCache.size > 6) midiCache.delete(midiCache.keys().next().value);
+    }
+    return p;
+  }
   function showPlaceholder(title, sub, actionsHTML, extra) {
     const ph = $('#player-placeholder');
     $('#ph-title').textContent = title; $('#ph-sub').textContent = sub;
@@ -763,16 +1028,14 @@
     const old = $('.ph-recent', ph); if (old) old.remove();
     if (extra) $('#ph-actions').insertAdjacentHTML('beforebegin', extra);
     ph.hidden = false;
-    const card = $('.ph-card', ph); card.style.animation = 'none'; void card.offsetWidth; card.style.animation = '';
-    if (!rainFx) rainFx = FX.rain($('#rain'));
   }
-  function hidePlaceholder() { $('#player-placeholder').hidden = true; if (rainFx) { rainFx.stop(); rainFx = null; } }
+  function hidePlaceholder() { $('#player-placeholder').hidden = true; }
   function renderPlayerEmpty() {
     $('#player-bar').hidden = true;
     const recent = S.songs.filter(s => !s.missing).slice().sort((a, b) => (b.created || '').localeCompare(a.created || '')).slice(0, 4);
     showPlaceholder('Pick a song to play', recent.length ? 'Recently transcribed:' : 'Convert a video and it plays right here, falling notes and all.',
       `<button class="btn primary" data-ph="library">${icon('library')}Open library</button>`,
-      recent.length ? `<div class="ph-recent">${recent.map(s => `<button data-ph-song="${esc(s.id)}"><span class="mini">${s.thumb_url ? `<img alt="" src="${esc(s.thumb_url)}">` : ''}</span><b>${esc(s.title)}</b><small>${fmtDur(s.duration) || ''}</small>${icon('play')}</button>`).join('')}</div>` : '');
+      recent.length ? `<div class="ph-recent">${recent.map(s => `<button data-ph-song="${esc(s.id)}"><span class="mini">${s.thumb_url ? `<img alt="" decoding="async" src="${esc(s.thumb_url)}">` : ''}</span><b>${esc(s.title)}</b><small>${fmtDur(s.duration) || ''}</small>${icon('play')}</button>`).join('')}</div>` : '');
   }
   $('#player-placeholder').addEventListener('click', e => {
     const b = e.target.closest('[data-ph], [data-ph-song]'); if (!b) return;
@@ -780,8 +1043,8 @@
     const a = b.dataset.ph, id = S.current && S.current.id;
     if (a === 'library') setTab('library');
     if (a === 'synthesia') act('open_midi', id, 'Opening in Synthesia');
-    if (a === 'standalone') act('open_player_html', id);
-    if (a === 'folder') act('open_folder', id);
+    if (a === 'standalone') act('open_player_html', id, 'Opening the player');
+    if (a === 'folder') act('open_folder', id, null, b);
     if (a === 'retry') openSong(id);
   });
   function closeSong() {
@@ -794,31 +1057,28 @@
     if (s.missing) return toast('That song folder is missing.', 'bad');
     if (S.player) { try { S.player.destroy(); } catch (e) { /* ignore */ } S.player = null; }
     S.current = s;
+    const midiP = prefetchMidi(s);
     $('#player-bar').hidden = false;
     $('#player-name').textContent = s.title;
-    $('#player-chips').innerHTML = songChips(s).replace('class="chip"', 'class="chip"');
-    if (s.aligned) $('#player-chips').insertAdjacentHTML('beforeend', `<span class="chip good">${icon('target')}Aligned</span>`);
+    $('#player-chips').innerHTML = songChips(s) + followChip(s);
     $('#player-score').hidden = !(s.files && s.files.score);
-    if (S.tab !== 'player') setTab('player');
     const host = $('#player-host');
     host.innerHTML = '<div class="player-loading"><div class="spinner"></div></div>';
     hidePlaceholder();
+    if (S.tab !== 'player') setTab('player');
+    await afterPaint();   // the click shows first, then the build
+    if (S.current !== s) return;
     const ok = await loadPlayerLib();
     if (S.current !== s) return;
     const fallbackActs = `<button class="btn primary" data-ph="synthesia">${icon('keys')}Open in Synthesia</button>` +
-      (s.files && s.files.player ? `<button class="btn ghost" data-ph="standalone">${icon('external')}Standalone player</button>` : '') +
-      `<button class="btn ghost" data-ph="folder">${icon('folder')}Folder</button>`;
+      (s.files && s.files.player ? `<button class="btn" data-ph="standalone">${icon('external')}Standalone player</button>` : '') +
+      `<button class="btn" data-ph="folder">${icon('folder')}Folder</button>`;
     if (!ok) {
       host.innerHTML = '';
       return showPlaceholder('In-app player not installed yet', 'The player component (sheet2synth/web/player) is missing, so this song can\u2019t play here. Open it in Synthesia or the standalone player instead.', fallbackActs);
     }
     try {
-      let midi;
-      if (MOCK || !s.midi_url) midi = window.MockApi.demo_midi(s.id);
-      else {
-        const r = await fetch(s.midi_url); if (!r.ok) throw new Error('MIDI not found (' + r.status + ')');
-        midi = await r.arrayBuffer();
-      }
+      const midi = MOCK || !s.midi_url ? window.MockApi.demo_midi(s.id) : await midiP;
       if (S.current !== s) return;
       host.innerHTML = '';
       S.player = window.S2SPlayer.create(host, {
@@ -833,13 +1093,14 @@
       if (S.tab === 'player' && S.player.focus) S.player.focus();   // Space plays right away
     } catch (e) {
       console.error(e); host.innerHTML = '';
+      midiCache.delete(s.id);
       showPlaceholder('The player hit a snag', String(e && e.message || e), `<button class="btn primary" data-ph="retry">${icon('refresh')}Try again</button>` + fallbackActs);
     }
   }
   $('#player-back').onclick = () => setTab('library');
-  $('#player-synthesia').onclick = () => S.current && act('open_midi', S.current.id, 'Opening in Synthesia');
-  $('#player-score').onclick = () => S.current && act('open_score', S.current.id);
-  $('#player-folder').onclick = () => S.current && act('open_folder', S.current.id);
+  $('#player-synthesia').onclick = e => S.current && act('open_midi', S.current.id, 'Opening in Synthesia', e.currentTarget);
+  $('#player-score').onclick = e => S.current && act('open_score', S.current.id, 'Opening the score', e.currentTarget);
+  $('#player-folder').onclick = e => S.current && act('open_folder', S.current.id, null, e.currentTarget);
 
   /* ======================================================== VIDEO EXPORT */
   // Renders the falling notes frame by frame with the player's own renderer and
@@ -850,7 +1111,7 @@
     const p = Object.assign({ res: '1080p', shape: 'wide', fps: 60, audio: 'piano', titleCard: true, progress: false,
       watermark: '', subtitle: '' }, store.get('export', {}));
     const v = S.player && S.player.getView ? S.player.getView() : {};
-    p.theme = p.themeLock && p.theme ? p.theme : (v.theme || p.theme || 'aurora');
+    p.theme = p.themeLock && p.theme ? p.theme : (v.theme || p.theme || 'recital');
     p.view = v;
     p.range = p.shape === 'tall' ? 'fit' : (v.range || 'full');
     if (p.audio === 'original' && !(s.aligned && s.audio_url)) p.audio = 'piano';
@@ -870,11 +1131,11 @@
   async function openExport() {
     const s = S.current;
     if (!s || !S.player || !window.S2SPlayer) return toast('Open a song in the player first.', 'bad');
-    if (MOCK) return toast('Video export runs in the desktop app.', '');
-    if (!window.S2SPlayer.exportVideo || typeof VideoEncoder === 'undefined') return toast('Video export needs the desktop app (WebView2).', 'bad');
+    if (MOCK && !params.has('exportui')) return toast('Video export runs in the desktop app.', '');
+    if (!MOCK && (!window.S2SPlayer.exportVideo || typeof VideoEncoder === 'undefined')) return toast('Video export needs the desktop app (WebView2).', 'bad');
     if (EX.running) return toast('A video is already being exported.', 'bad');
     if (S.player.pause) S.player.pause();
-    const P = exportPrefs(s);
+    const P2 = exportPrefs(s);
     const themes = window.S2SPlayer.themes || [];
     const root = $('#modal-root');
     root.innerHTML = `<div class="modal export-modal" role="dialog" aria-modal="true" aria-label="Export video">
@@ -885,7 +1146,7 @@
           <div class="ex-preview"><canvas id="ex-canvas"></canvas><div class="ex-badge" id="ex-badge"></div></div>
           <div class="ex-run" id="ex-run" hidden>
             <div class="ex-bar"><i id="ex-fill"></i></div>
-            <div class="ex-stat"><b id="ex-stage">Preparing…</b><span id="ex-eta"></span></div>
+            <div class="ex-stat"><b id="ex-stage">Preparing\u2026</b><span id="ex-eta"></span></div>
           </div>
           <div class="ex-done" id="ex-done" hidden></div>
         </div>
@@ -895,7 +1156,7 @@
           <div class="field"><span>Keyboard</span><div class="seg ex-seg" data-k="range"><button data-v="full">88 keys</button><button data-v="fit">Fit the song</button></div></div>
           <div class="field"><span>Frame rate</span><div class="seg ex-seg" data-k="fps"><button data-v="30">30 fps</button><button data-v="60">60 fps</button></div></div>
           <div class="field"><span>Design</span><select data-k="theme">${themes.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select></div>
-          <div class="field"><span>Sound</span><div class="seg ex-seg" data-k="audio"><button data-v="piano">Piano</button><button data-v="original" ${s.aligned && s.audio_url ? '' : 'disabled title="Only for songs aligned to a recording"'}>Original</button><button data-v="none">None</button></div>
+          <div class="field"><span>Sound</span><div class="seg ex-seg" data-k="audio"><button data-v="piano">Piano</button><button data-v="original" ${s.aligned && s.audio_url ? '' : 'disabled title="Only for songs that follow a recording"'}>Original</button><button data-v="none">None</button></div>
             <small id="ex-audio-note"></small></div>
           <div class="field"><span>Title</span><input data-k="title" maxlength="120" spellcheck="false"><input data-k="subtitle" maxlength="120" placeholder="Subtitle, e.g. Piano tutorial (optional)" spellcheck="false"></div>
           <div class="field"><span>Watermark</span><input data-k="watermark" maxlength="60" placeholder="Your channel name (optional)" spellcheck="false"></div>
@@ -906,27 +1167,27 @@
           <small class="ex-hint">Note speed, note names, particles and bar lines come from the player's Design panel.</small>
         </div>
       </div>
-      <div class="m-actions"><span class="ex-size" id="ex-size"></span><button class="btn ghost" data-x="close">Cancel</button><button class="btn primary" data-x="go">${icon('download')}Export</button></div>
+      <div class="m-actions"><span class="ex-size" id="ex-size"></span><button class="btn" data-x="close">Cancel</button><button class="btn primary" data-x="go">${icon('download')}Export</button></div>
     </div>`;
-    root.hidden = false; root.classList.remove('closing');
+    root.hidden = false;
     const M = $('.export-modal', root), form = $('#ex-form', M), cv = $('#ex-canvas', M);
     const prev = { r: null, song: null, t: 0 };
 
     function sync() {
-      $$('.ex-seg', form).forEach(g => $$('button', g).forEach(b => b.classList.toggle('on', String(P[g.dataset.k]) === b.dataset.v)));
-      $('select[data-k="theme"]', form).value = P.theme;
-      $$('input[data-k]', form).forEach(i => { if (i.type === 'checkbox') i.checked = !!P[i.dataset.k]; else if (document.activeElement !== i) i.value = P[i.dataset.k] || ''; });
-      const [w, h] = exportDims(P);
-      $('#ex-badge', M).textContent = `${w}×${h} · ${P.fps} fps`;
-      $('#ex-audio-note', M).textContent = P.audio === 'piano' ? 'Rendered with the player’s piano: exactly what Play sounds like.'
-        : P.audio === 'original' ? 'The recording, lined up with the notes.' : 'Silent video.';
-      const mb = (w * h * P.fps * 0.13 / 8 / 1e6) * ((+s.duration || 180) + 5) * 0.7;
-      $('#ex-size', M).textContent = '≈ ' + (mb > 1000 ? (mb / 1000).toFixed(1) + ' GB' : Math.round(mb) + ' MB');
+      $$('.ex-seg', form).forEach(g => $$('button', g).forEach(b => b.classList.toggle('on', String(P2[g.dataset.k]) === b.dataset.v)));
+      $('select[data-k="theme"]', form).value = P2.theme;
+      $$('input[data-k]', form).forEach(i => { if (i.type === 'checkbox') i.checked = !!P2[i.dataset.k]; else if (document.activeElement !== i) i.value = P2[i.dataset.k] || ''; });
+      const [w, h] = exportDims(P2);
+      $('#ex-badge', M).textContent = `${w}\u00D7${h} \u00B7 ${P2.fps} fps`;
+      $('#ex-audio-note', M).textContent = P2.audio === 'piano' ? 'Rendered with the player\u2019s piano: exactly what Play sounds like.'
+        : P2.audio === 'original' ? 'The recording, lined up with the notes.' : 'Silent video.';
+      const mb = (w * h * P2.fps * 0.13 / 8 / 1e6) * ((+s.duration || 180) + 5) * 0.7;
+      $('#ex-size', M).textContent = '\u2248 ' + (mb > 1000 ? (mb / 1000).toFixed(1) + ' GB' : Math.round(mb) + ' MB');
       drawPreview();
     }
     function drawPreview() {
       if (EX.running) return;
-      const [w, h] = exportDims(P), box = cv.parentNode.getBoundingClientRect();
+      const [w, h] = exportDims(P2), box = cv.parentNode.getBoundingClientRect();
       const scale = Math.min(box.width / w, box.height / h), cw = Math.round(w * scale), ch = Math.round(h * scale);
       cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
       const song = S.player.song;
@@ -934,30 +1195,30 @@
         prev.r = new window.S2SPlayer.core.Renderer(cv, song, {});
         const ns = song.notes; prev.t = ns.length ? ns[Math.floor(ns.length * 0.3)].start + 0.4 : 1;
       }
-      const v = P.view || {}, base = w >= h ? 1920 : 1080;
-      prev.r.set({ theme: P.theme, fall: v.fall, labels: v.labels, range: P.range, particles: false, bars: v.bars !== false,
-        pedal: false, title: P.title, subtitle: P.subtitle, titleCard: P.titleCard, progress: P.progress, watermark: P.watermark });
+      const v = P2.view || {}, base = w >= h ? 1920 : 1080;
+      prev.r.set({ theme: P2.theme, fall: v.fall, labels: v.labels, range: P2.range, particles: false, bars: v.bars !== false,
+        pedal: false, title: P2.title, subtitle: P2.subtitle, titleCard: P2.titleCard, progress: P2.progress, watermark: P2.watermark });
       prev.r.setSize(base, base * h / w, cw * (devicePixelRatio || 1) / base);
-      prev.r.draw(prev.t, 0, { videoTime: P.titleCard ? 2.0 : 10, spawn: false });
+      prev.r.draw(prev.t, 0, { videoTime: P2.titleCard ? 2.0 : 10, spawn: false });
     }
     form.addEventListener('click', e => {
       const b = e.target.closest('.ex-seg button'); if (!b || EX.running) return;
-      const k = b.parentNode.dataset.k; P[k] = k === 'fps' ? +b.dataset.v : b.dataset.v;
-      if (k === 'shape') P.range = P.shape === 'tall' ? 'fit' : ((P.view && P.view.range) || 'full');   // Shorts: wide enough notes
+      const k = b.parentNode.dataset.k; P2[k] = k === 'fps' ? +b.dataset.v : b.dataset.v;
+      if (k === 'shape') P2.range = P2.shape === 'tall' ? 'fit' : ((P2.view && P2.view.range) || 'full');   // Shorts: wide enough notes
       sync();
     });
     form.addEventListener('input', e => {
       const i = e.target.closest('[data-k]'); if (!i || EX.running) return;
-      P[i.dataset.k] = i.type === 'checkbox' ? i.checked : i.value;
-      if (i.dataset.k === 'theme') P.themeLock = true;
+      P2[i.dataset.k] = i.type === 'checkbox' ? i.checked : i.value;
+      if (i.dataset.k === 'theme') P2.themeLock = true;
       sync();
     });
-    const save = () => store.set('export', { res: P.res, shape: P.shape, fps: P.fps, audio: P.audio, titleCard: P.titleCard,
-      progress: P.progress, watermark: P.watermark, subtitle: P.subtitle, theme: P.theme, themeLock: !!P.themeLock });
+    const save = () => store.set('export', { res: P2.res, shape: P2.shape, fps: P2.fps, audio: P2.audio, titleCard: P2.titleCard,
+      progress: P2.progress, watermark: P2.watermark, subtitle: P2.subtitle, theme: P2.theme, themeLock: !!P2.themeLock });
     const close = () => {
       if (EX.running) return;
       save();
-      root.classList.add('closing'); setTimeout(() => { root.hidden = true; root.innerHTML = ''; }, 240); S.modal = null;
+      root.hidden = true; root.innerHTML = ''; S.modal = null;
     };
     S.modal = () => { if (EX.running) EX.running.cancel(); else close(); };
     root.onclick = e => {
@@ -968,14 +1229,15 @@
       if (b.dataset.x === 'open' && EX.path) api('open_file', EX.path);
       if (b.dataset.x === 'reveal' && EX.path) api('reveal_file', EX.path);
     };
-    requestAnimationFrame(sync);
+    afterPaint().then(sync);
 
     async function run() {
+      if (MOCK) return toast('Video export runs in the desktop app.', '');
       save();
-      const [w, h] = exportDims(P), goBtn = $('[data-x="go"]', M), closeBtn = $('[data-x="close"]', M);
+      const [w, h] = exportDims(P2), goBtn = $('[data-x="go"]', M), closeBtn = $('[data-x="close"]', M);
       const signal = { aborted: false };
       let eid = null, url = null;
-      EX.running = { cancel() { signal.aborted = true; $('#ex-stage', M).textContent = 'Cancelling…'; } };
+      EX.running = { cancel() { signal.aborted = true; $('#ex-stage', M).textContent = 'Cancelling\u2026'; } };
       EX.path = null;
       M.classList.add('running'); goBtn.disabled = true; closeBtn.textContent = 'Cancel export';
       $('#ex-run', M).hidden = false; $('#ex-done', M).hidden = true;
@@ -985,8 +1247,8 @@
       const t0 = performance.now();
       try {
         let bank = S.player.engine && S.player.engine.bank;
-        if (!bank && P.audio === 'piano') {
-          setP(0, 'Loading the piano…');
+        if (!bank && P2.audio === 'piano') {
+          setP(0, 'Loading the piano\u2026');
           bank = await window.S2SPlayer.core.loadBank({ samplesBaseUrl: new URL('../../web/player/piano/', location.href).href });
         }
         const r = await fetch(s.midi_url); if (!r.ok) throw new Error('MIDI not found (' + r.status + ')');
@@ -994,8 +1256,8 @@
         const sink = {
           begin: async info => {
             const b = await api('export_begin', s.id, { width: info.width, height: info.height, fps: info.fps, frames: info.frames,
-              preroll: info.preroll, codec: info.codec, description: u8b64(info.description), title: P.title || s.title,
-              design: (themes.find(t => t.id === P.theme) || {}).name || P.theme });
+              preroll: info.preroll, codec: info.codec, description: u8b64(info.description), title: P2.title || s.title,
+              design: (themes.find(t => t.id === P2.theme) || {}).name || P2.theme });
             if (!b || !b.ok) throw new Error((b && b.error) || 'could not start the export');
             eid = b.id; url = b.url; EX.path = b.path;
           },
@@ -1004,23 +1266,23 @@
         };
         const res = await window.S2SPlayer.exportVideo({
           midi, firstBar: s.first_bar != null ? s.first_bar : (s.aligned ? 0 : 1),
-          width: w, height: h, fps: P.fps, view: Object.assign({}, P.view, { theme: P.theme, range: P.range }),
-          title: P.title, subtitle: P.subtitle, titleCard: P.titleCard, progress: P.progress, watermark: P.watermark,
-          audio: P.audio === 'piano' ? 'piano' : 'none', bank, signal,
+          width: w, height: h, fps: P2.fps, view: Object.assign({}, P2.view, { theme: P2.theme, range: P2.range }),
+          title: P2.title, subtitle: P2.subtitle, titleCard: P2.titleCard, progress: P2.progress, watermark: P2.watermark,
+          audio: P2.audio === 'piano' ? 'piano' : 'none', bank, signal,
           onProgress(st, f, canvas, info) {
-            if (st === 'audio') setP(f * 0.08, 'Rendering the piano…');
+            if (st === 'audio') setP(f * 0.08, 'Rendering the piano\u2026');
             else {
-              setP(0.08 + f * 0.86, `Rendering video · ${Math.round(f * 100)}%`);
+              setP(0.08 + f * 0.86, `Rendering video \u00B7 ${Math.round(f * 100)}%`);
               if (info && info.fps > 0 && f > 0.01) {
                 const left = (info.frames - info.frame) / info.fps;
-                eta.textContent = `${Math.round(info.fps)} fps · ${fmtDur(left)} left`;
+                eta.textContent = `${Math.round(info.fps)} fps \u00B7 ${fmtDur(left)} left`;
               }
               if (canvas) { cv.width = cv.clientWidth * (devicePixelRatio || 1); cv.height = cv.clientHeight * (devicePixelRatio || 1); pctx.drawImage(canvas, 0, 0, cv.width, cv.height); }
             }
           }
         }, sink);
-        setP(0.95, 'Writing the MP4…'); eta.textContent = '';
-        const fin = await api('export_finish', eid, P.audio);
+        setP(0.95, 'Writing the MP4\u2026'); eta.textContent = '';
+        const fin = await api('export_finish', eid, P2.audio);
         if (!fin || !fin.ok) throw new Error((fin && fin.error) || 'could not write the video');
         let st;
         for (;;) {
@@ -1035,9 +1297,9 @@
         $('#ex-run', M).hidden = true;
         const done = $('#ex-done', M);
         done.hidden = false;
-        done.innerHTML = `<div class="ex-ok">${icon('check')}<div><b>Video saved</b><small>${res.width}×${res.height} · ${res.fps} fps · ${fmtDur(res.duration)} · ${(st.size / 1e6).toFixed(st.size > 1e8 ? 0 : 1)} MB · made in ${fmtDur(secs)}</small></div></div>
+        done.innerHTML = `<div class="ex-ok">${icon('check')}<div><b>Video saved</b><small>${res.width}\u00D7${res.height} \u00B7 ${res.fps} fps \u00B7 ${fmtDur(res.duration)} \u00B7 ${(st.size / 1e6).toFixed(st.size > 1e8 ? 0 : 1)} MB \u00B7 made in ${fmtDur(secs)}</small></div></div>
           <code>${esc(st.path)}</code>
-          <div class="ex-done-actions"><button class="btn primary small" data-x="open">${icon('play')}Play video</button><button class="btn ghost small" data-x="reveal">${icon('folder')}Show in folder</button></div>`;
+          <div class="ex-done-actions"><button class="btn primary small" data-x="open">${icon('play')}Play video</button><button class="btn small" data-x="reveal">${icon('folder')}Show in folder</button></div>`;
         toast('Video exported', 'good');
       } catch (e) {
         const cancelled = signal.aborted || (e && e.cancelled);
@@ -1099,7 +1361,7 @@
       return;
     }
     if (e.ctrlKey && /^[123]$/.test(e.key)) { e.preventDefault(); setTab(TABS[+e.key - 1]); return; }
-    if (e.ctrlKey && e.key.toLowerCase() === 'f') { e.preventDefault(); if (S.tab !== 'library') setTab('library'); setTimeout(() => $('#lib-search').focus(), 60); return; }
+    if (e.ctrlKey && e.key.toLowerCase() === 'f') { e.preventDefault(); if (S.tab !== 'library') setTab('library'); $('#lib-search').focus(); return; }
   });
   addEventListener('paste', e => {
     if (/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) return;
@@ -1109,49 +1371,67 @@
     useDropped([t]);
   });
 
+  // The first time a face is shaped with a feature set (small caps, old-style or tabular figures,
+  // italic) the browser loads the font and builds its shaping caches: tens of ms. Do that once,
+  // off screen, while idle, so no click pays for it.
+  function warmFonts() {
+    const w = document.createElement('div');
+    w.setAttribute('aria-hidden', 'true');
+    w.style.cssText = 'position:fixed;left:-9999px;top:0;visibility:hidden;contain:strict;width:10px;height:10px';
+    const t = 'Aa Bb Cc Dd 0123456789 % \u00B7 \u2013 Library Convert Player Play Folder Synthesia';
+    const looks = [['--text', ''], ['--text', 'font-style:italic'], ['--text', 'font-variant-caps:all-small-caps;letter-spacing:.1em'],
+      ['--text', 'font-variant-numeric:oldstyle-nums'], ['--text', 'font-style:italic;font-variant-numeric:oldstyle-nums'],
+      ['--text', 'font-variant-numeric:lining-nums tabular-nums'], ['--display', ''], ['--display', 'font-style:italic'],
+      ['--display', 'font-variant-numeric:lining-nums tabular-nums'], ['--mono', '']];
+    w.innerHTML = looks.map(([f, css]) => `<span style="font-family:var(${f});${css}">${t}</span>`).join('') +
+      '<span class="smufl">\uE050\uE4C0\uE032\uECA5</span>';
+    document.body.appendChild(w);
+    void w.offsetWidth;
+    requestAnimationFrame(() => setTimeout(() => w.remove(), 0));
+  }
+
   /* ============================================================== boot */
   window.S2S = { onNativeDrop: useDropped, setTab, openSong, state: S };
 
+  // the window is usable at once: the Convert form shows before the backend has answered
+  if (params.get('reduced') === '1') document.body.classList.add('reduced');
+  $('#opt-align').checked = store.get('align', true);
+  $('#opt-guitar').checked = store.get('guitarTab', false);
+  $('#opt-out').value = store.get('out', '') || '';
+  swingUI(); tuneSummary();
+  setTab(params.get('tab') || 'convert');
+  document.body.classList.remove('booting');
+  if (S.tab === 'convert' && !params.get('demo')) src.focus({ preventScroll: true });
+
   async function boot() {
-    FX.ripples(document.body);
-    FX.spotlight();
-    if (params.get('reduced') === '1') document.body.classList.add('reduced');
-    if (params.get('shot') === '1') document.body.classList.add('shot');   // headless screenshots: settle entrance animations
     if (MOCK) backend = window.MockApi;
     else {
       backend = await whenPywebview();
       if (!backend) { backend = window.MockApi; toast('Desktop bridge not found \u2014 showing demo data.', 'bad'); }
     }
+    backendReady(backend);
     const st = await api('get_state') || {};
     S.defaultOut = st.default_out || '';
     setFull(st.fullscreen);
-    $('#opt-out').value = store.get('out', '') || S.defaultOut;
-    $('#opt-align').checked = store.get('align', true);
-    $('#opt-guitar').checked = store.get('guitar', true);
-    swingUI(); tuneSummary();
+    if (!$('#opt-out').value) $('#opt-out').value = S.defaultOut;
     setSongs(st.library || []);
-    const tab = params.get('tab') || 'convert';
-    const ind = $('#tab-indicator'); ind.classList.add('instant');
-    setTab(tab, { instant: true });
-    document.body.classList.remove('booting');
-    requestAnimationFrame(() => { moveIndicator(); requestAnimationFrame(() => ind.classList.remove('instant')); });
     if (params.get('open') === 'tune') tune.classList.add('open');
     if (params.get('src')) { src.value = params.get('src'); detectSource(); }
     if (st.job && st.job.state === 'running') { beginJob(st.job); }
     const demo = params.get('demo');
     if (MOCK && demo) {
       const j = MockApi._demo(demo); S.runThumb = null;
-      beginJob(j); clearInterval(S.pollTimer);
+      beginJob(j); stopPolling();
       appendLogs(j.logs); S.prevJobState = 'demo'; renderJob(j);
       if (j.state !== 'running') onJobEnd(j);
       if (params.get('log') === '1') $('#console').open = true;
-      if (demo === 'done' && params.get('confetti') === '1') setTimeout(() => FX.confetti({ prewarm: +params.get('prewarm') || 34 }), 50);
     }
     if (params.get('song')) openSong(params.get('song'));
-    if (MOCK && params.get('menu')) setTimeout(() => { const c = $(`.card[data-id="${params.get('menu')}"] .more-btn`); if (c) c.click(); }, 300);
-    if (MOCK && params.get('modal') === 'trash' && S.songs[0]) setTimeout(() => trashSong(S.songs[0]), 300);
+    if (MOCK && params.get('menu')) setTimeout(() => { const c = $(`.card[data-id="${params.get('menu')}"] .more-btn`); if (c) c.click(); }, 100);
+    if (MOCK && params.get('modal') === 'trash' && S.songs[0]) setTimeout(() => trashSong(S.songs[0]), 100);
     if (MOCK && params.get('toast')) toast(params.get('toast'), 'good', { label: 'Undo', run() {} });
-    if (tab === 'convert' && !demo) setTimeout(() => src.focus(), 400);
+    idle(warmFonts);
+    idle(() => loadPlayerLib());   // the first Play needs no download
   }
   boot();
 })();

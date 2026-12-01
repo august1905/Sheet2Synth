@@ -84,7 +84,7 @@ def case():
     sheet[slip]["pitch"] -= 1  # OMR misread: the sheet says a semitone lower
     anchors = [(4.0 * m, float(beat_time(4 * m)) - 0.4) for m in range(0, BARS, 4)]
     anchors[0] = (0.0, SHEET_AT)
-    res = align.align(sheet, meta, tr, anchors, log=lambda *a: None)
+    res = align.align(sheet, meta, tr, anchors, log=lambda *a: None, timing="performance")
     return dict(notes=sheet, meta=meta, tr=tr, truth=truth, skip=skip, octave=octave,
                 slip=slip, anchors=anchors, res=res)
 
@@ -191,7 +191,7 @@ def test_unmatched_timing_from_activation():
     R = np.zeros((1200, 88), np.float32)
     R[int(round((1.0 + 0.5 * 5.5 + 0.03) * 100)), 80 - 21] = 0.12  # weak re-strike, 30 ms late
     tr = {"notes": tn, "pedal": [], "rolls": {"onset": R}}
-    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None)
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, timing="performance")
     st = res["stats"]
     assert st["score_only_by_onset"] == 1 and st["score_only_by_warp"] == 1
     got = {x["pitch"]: x["on"] + res["offset"] for x in res["notes"]}
@@ -279,7 +279,7 @@ def test_realign_pipeline(case, tmp_path, monkeypatch):
     (work / "audio.m4a").write_bytes(b"")
     sn = {"schema": 1, "title": "Synthetic", "source": "test", "bpm": 110, "key_fifths": 0,
           "time": [4, 4], "split": 60, "notes": case["notes"], "measures": case["meta"],
-          "anchors": case["anchors"]}
+          "anchors": case["anchors"], "timing": "performance"}
     (work / "score_notes.json").write_text(json.dumps(sn))
     monkeypatch.setattr(audio, "transcribe", lambda *a, **k: case["tr"])
     stages = []
@@ -322,7 +322,7 @@ def _song_dir(case, out):
     (work / "audio.m4a").write_bytes(b"")
     sn = {"schema": 1, "title": "Synthetic", "source": "test", "bpm": 110, "key_fifths": 0,
           "time": [4, 4], "split": 60, "notes": case["notes"], "measures": case["meta"],
-          "anchors": case["anchors"]}
+          "anchors": case["anchors"], "timing": "performance"}
     (work / "score_notes.json").write_text(json.dumps(sn))
     return out
 
@@ -438,7 +438,7 @@ def test_note_misplaced_in_its_bar_takes_its_played_time():
         tn.append((t + 1.4, t + 2.0, 74 + (i % 3), 70))
         t += 2.1
     tr = {"notes": sorted(tn), "pedal": [], "rolls": None}
-    res = align.align(notes, meta, tr, [(0.0, 1.8)], log=lambda *a: None)
+    res = align.align(notes, meta, tr, [(0.0, 1.8)], log=lambda *a: None, timing="performance")
     off = res["offset"]
     slipped = [x for x in res["notes"] if 12.0 <= x["beat"] < 17.0 and x["pitch"] in (61, 64, 67)]
     assert len(slipped) == 3 and all(x["src"] in ("match", "moved") for x in slipped)
@@ -543,7 +543,7 @@ def test_missed_tie_is_one_held_note(tmp_path):
     sheet = notes + [played_repeat, tie, gap]
     anchors = [(4.0 * m, float(beat_time(4 * m)) - 0.4) for m in range(0, BARS, 4)]
     anchors[0] = (0.0, SHEET_AT)
-    res = align.align(sheet, meta, tr, anchors, log=lambda *a: None)
+    res = align.align(sheet, meta, tr, anchors, log=lambda *a: None, timing="performance")
     assert res["stats"]["ties_merged"] == 1
     assert res["report"]["ties_merged"] == [{"measure": 4, "beat": 3.0, "pitch": "F#4", "hand": "L"}]
     path = str(tmp_path / "t.mid")
@@ -559,3 +559,65 @@ def test_missed_tie_is_one_held_note(tmp_path):
     rep = [b for b in back if b[2] == 71 and b[4] == 1
            and beat_time(27.5) < b[0] + off < beat_time(31.5)]           # bar 8, left hand
     assert len(rep) == 2                                                # played twice: two notes
+
+
+# ------------------------------------------------------------- sheet timing (default)
+def test_sheet_timing_plays_the_written_rhythm(case):
+    """Default timing: every note at its written beat on one smooth tempo curve
+    from the recording. Chords sound together, the rhythm is the sheet's, and the
+    curve follows the performer's rubato (beat_time) within ~15 ms even though
+    each played note is up to 25 ms early/late."""
+    res = align.align(case["notes"], case["meta"], case["tr"], case["anchors"], log=lambda *a: None,
+                      time_sig=(4, 4))
+    st = res["stats"]
+    assert st["timing"] == "sheet" and st["split_chord_pct"] == 0.0 and st["tempo_dev_ms"] < 15
+    off = res["offset"]
+    by_beat = {}
+    for x in res["notes"]:
+        by_beat.setdefault((round(x["beat"], 4), x["hand"]), set()).add(round(x["on"], 9))
+        assert abs(x["on"] + off - beat_time(x["beat"])) < 0.015, x
+    assert all(len(v) == 1 for v in by_beat.values())          # chords exactly together
+    assert len(res["notes"]) == len(case["notes"])               # every sheet note, once
+
+
+def _swing_case(ratio, bars=12, spb=0.5):
+    meta, notes, tn = [], [], []
+    for m in range(bars):
+        meta.append({"start": 4.0 * m, "len": 4.0})
+        for k in range(8):
+            b = 4.0 * m + 0.5 * k
+            p = 72 + (k * 5 + m) % 9
+            notes.append({"start": b, "dur": 0.5, "pitch": p, "hand": "R", "measure": m})
+            t = 1.0 + spb * (np.floor(b) + (ratio if k % 2 else 0.0))
+            tn.append((t, t + 0.2, p, 70))
+        notes.append({"start": 4.0 * m, "dur": 4.0, "pitch": 48 + m % 5, "hand": "L", "measure": m})
+        tn.append((1.0 + spb * 4 * m, 1.0 + spb * (4 * m + 3.8), 48 + m % 5, 60))
+    return notes, meta, {"notes": sorted(tn), "pedal": [], "rolls": None}
+
+
+def test_swing_is_found_and_played():
+    notes, meta, tr = _swing_case(0.66)
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, time_sig=(4, 4))
+    assert abs(res["stats"]["swing"] - 0.66) < 0.02
+    off = [x for x in res["notes"] if abs(x["beat"] % 1 - 0.5) < 1e-6]
+    on = {round(x["beat"]): x["on"] for x in res["notes"] if x["beat"] % 1 == 0 and x["hand"] == "R"}
+    for x in off:   # an off-beat eighth sounds 2/3 into its beat, as played
+        b = np.floor(x["beat"])
+        if b + 1 in on and b in on:
+            assert abs((x["on"] - on[b]) / (on[b + 1] - on[b]) - 0.66) < 0.03
+    straight = align.align(*_swing_case(0.5)[:2], _swing_case(0.5)[2], [(0.0, 0.8)],
+                           log=lambda *a: None, time_sig=(4, 4))
+    assert straight["stats"]["swing"] is None
+
+
+def test_bars_past_the_last_heard_note_keep_the_pieces_tempo():
+    """Regression (Skating's ending: the tempo of the last few beats ran on and
+    crammed the final bars): written bars nobody is heard playing continue at
+    the piece's usual tempo."""
+    notes, meta, tr = _swing_case(0.5, bars=12)
+    heard_until = 1.0 + 0.5 * 36          # the recording stops after bar 9
+    tr["notes"] = [n for n in tr["notes"] if n[0] < heard_until - 0.01]
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, time_sig=(4, 4))
+    down = sorted({round(x["on"], 4) for x in res["notes"] if x["beat"] % 4 == 0})
+    gaps = np.diff(down)
+    assert np.allclose(gaps, 2.0, atol=0.03), gaps                # 4 beats x 0.5 s, to the end

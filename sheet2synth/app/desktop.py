@@ -25,7 +25,7 @@ def run(debug: bool = False):
     window = webview.create_window(
         "Sheet2Synth", server.base + "app/web/index.html", js_api=api,
         width=1440, height=900, min_size=(980, 640), fullscreen=True, frameless=True,
-        easy_drag=False, background_color="#0a0c16", text_select=False)
+        easy_drag=False, background_color="#15100c", text_select=False)
     api._window = window
 
     def on_drop(e):

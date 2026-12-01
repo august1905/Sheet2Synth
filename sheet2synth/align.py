@@ -315,7 +315,8 @@ def match_notes(sb, sp, warp, on, ap, win):
 
 
 # ---------------------------------------------------------------- main
-def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
+def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing="sheet",
+          time_sig=None, progress=None):
     """notes: score notes {start, dur, pitch, hand, measure} (beats);
     meta: measures {start, len}; tr: transcription {"notes": [(on, off, pitch,
     vel)], "pedal": [(on, off)], "rolls": {...} or None}; anchors: [(beat,
@@ -328,8 +329,14 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
     audio gives onsets, releases, velocities and the pedal. Times in the
     result are MIDI times = audio time - offset (MIDI starts one beat, or the
     pickup, before the first note). Returns {"notes", "pedal", "warp",
-    "offset", "report", "stats"}."""
+    "offset", "report", "stats"}.
+
+    timing="sheet" (default): every note plays exactly at its written rhythm;
+    the recording gives one smooth tempo curve (fit_tempo through the heard
+    notes), the loudness of each note and the pedal. timing="performance": each
+    heard note at the moment it was played (the old behaviour)."""
     check = check or (lambda: None)
+    prog = progress or (lambda f: None)
     n_sheet = len(notes)
     uniq = {}  # OMR double voices: one key can't be struck twice at once
     for n in notes:
@@ -360,8 +367,10 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
 
     # 1-2. frame DTW -> coarse beat->time warp (sheet pitches only)
     exact = [x for x in tn if x[2] in sheet_p]
+    prog(0.05)
     warp, dstats = coarse_warp(sb, sd, sp, exact, anchors, log, check)
     check()
+    prog(0.55)
 
     # 3. note matching per pitch (a transcription note only matches a sheet
     # note of the same pitch), refining the warp from the matches
@@ -476,6 +485,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
                         "played": note_name(int(sp[k] + d)), "hand": hands[k],
                         "time": round(float(on[l]), 3)})
 
+    prog(0.7)
     # 5. every sheet note gets a time: matched -> the audio; others -> the
     # matched onset of their chord, an onset in the model's activation, or the warp
     rolls = tr.get("rolls")
@@ -493,7 +503,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
             src = ("octave" if k in shift else "pitchfix" if k in fix
                    else "moved" if k in in_bar else "match")
             out.append({"on": a0, "off": a1, "pitch": p, "vel": v, "hand": n["hand"],
-                        "src": src, "beat": float(sb[k]), "nl": nl})
+                        "src": src, "beat": float(sb[k]), "bend": float(sb[k] + sd[k]), "nl": nl})
             continue
         mt = mates.get(round(float(sb[k]), 4), [])
         guess = float(np.median(mt)) if mt else float(e[k])
@@ -509,7 +519,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
         how[src] += 1
         placed.setdefault(p, []).append(t0)
         out.append({"on": t0, "off": t0 + nl, "pitch": p, "vel": None, "hand": n["hand"],
-                    "src": src, "beat": float(sb[k]), "nl": nl})
+                    "src": src, "beat": float(sb[k]), "bend": float(sb[k] + sd[k]), "nl": nl})
         rep_s.append({**_where(meta, sb[k]), "pitch": note_name(p), "hand": n["hand"],
                       "time": round(t0, 3), "timed_by": src})
 
@@ -548,6 +558,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
         if root is not None and x["vel"] is None:
             if out[root]["vel"] is None:
                 out[root]["off"] = max(out[root]["off"], x["off"])
+            out[root]["bend"] = max(out[root]["bend"], x["bend"])
             tied.add(k)
             rep_tie.append({**_where(meta, sb[k]), "pitch": note_name(x["pitch"]),
                             "hand": x["hand"]})
@@ -569,6 +580,13 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
         vel.append(int(np.clip(round(v), 1, 127)))
     for x, v in zip(out, vel):
         x["vel"] = v
+
+    prog(0.85)
+    timing_stats = {"timing": "performance"}
+    if timing == "sheet":
+        sw = _sheet_timing(out, time_sig, log, meta)
+        if sw is not None:
+            warp, timing_stats = sw
 
     # chords that don't sound together (heard notes > 80 ms from their chord):
     # rolled chords do this a little; a wrong match does it a lot
@@ -604,6 +622,8 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
         x["off"] -= offset
     pedal = [(max(a, first) - offset, min(b, last + 3.0) - offset)
              for a, b in tr.get("pedal") or [] if b > first and a < last]
+    if timing_stats.get("timing") == "sheet":
+        pedal = _snap_pedal(pedal, sorted({x["on"] for x in out}))
     warp = Warp(warp.b, warp.t - offset)
     out.sort(key=lambda x: (x["on"], x["pitch"]))
 
@@ -622,7 +642,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
              "score_only": len(notes) - len(m), "score_only_by_chord": how["chord"],
              "score_only_by_onset": how["onset"], "score_only_by_warp": how["warp"],
              "audio_notes": len(allp), "audio_only_ignored": len(allp) - len(m),
-             "audio_offset": round(offset, 4), **dstats}
+             "audio_offset": round(offset, 4), **dstats, **timing_stats}
     log(f"align: matched {len(m)}/{len(notes)} sheet notes ({len(shift)} in {len(octs)} "
         f"octave runs); unmatched timed by chord {how['chord']}, onset {how['onset']}, "
         f"warp {how['warp']}; {len(tied)} missed ties merged; "
@@ -634,6 +654,245 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None):
                        "ties_merged": rep_tie,
                        "large_shifts": rep_shift,
                        "audio_only": rep_a}}
+
+
+def fit_tempo(pb, pt, pw=None, b_lo=None, b_hi=None, lam=1.0, delta=0.04, delta_s=0.03, iters=15,
+              knots=None):
+    """Smooth beat -> seconds map through (beat, onset time, weight) points.
+
+    One unknown per beat (the time each beat falls on; tempo is constant within
+    a beat). Minimises a robust (Huber) misfit to the points plus lam x a robust
+    penalty on tempo changes from one beat to the next: a few wrong points can't
+    bend it, rubato and ritardandi are followed, a fermata or a sudden a tempo
+    costs only linearly. Beats without points take the tempo of their
+    neighbours. knots: the beats the tempo may change on (default: every
+    whole beat; the MIDI writer's beat grid, which follows the bars, when given).
+    Returns (knot beats, knot times)."""
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spl
+    pb, pt = np.asarray(pb, float), np.asarray(pt, float)
+    pw = np.ones(len(pb)) if pw is None else np.asarray(pw, float)
+    b_lo = float(np.floor(min(pb.min(), b_lo if b_lo is not None else pb.min())))
+    b_hi = float(np.ceil(max(pb.max(), b_hi if b_hi is not None else pb.max())))
+    if knots is None:
+        kb = np.arange(b_lo, b_hi + 1.0)
+    else:
+        kb = np.unique(np.round(np.concatenate([np.asarray(knots, float), [b_lo, b_hi]]), 6))
+        kb = kb[(kb >= b_lo) & (kb <= b_hi)]
+    K, n = len(kb), len(pb)
+    i = np.clip(np.searchsorted(kb, pb, side="right") - 1, 0, K - 2)
+    f = pb - kb[i]
+    A = sp.csr_matrix((np.concatenate([1 - f, f]), (np.tile(np.arange(n), 2), np.concatenate([i, i + 1]))),
+                      shape=(n, K))
+    # tempo change between neighbouring knot intervals (slopes, per beat)
+    h = np.diff(kb)
+    D = sp.diags([1 / h[:-1], -(1 / h[:-1] + 1 / h[1:]), 1 / h[1:]], [0, 1, 2], shape=(K - 2, K))
+    # start through the points themselves (monotone), so the robust weights start
+    # from small residuals everywhere: a rubato piece is far from any one tempo
+    o = np.argsort(pb, kind="stable")
+    x = np.interp(kb, pb[o], np.maximum.accumulate(pt[o]))
+    for _ in range(iters):
+        r = A @ x - pt
+        wd = pw * np.minimum(1.0, delta / np.maximum(np.abs(r), 1e-9))
+        d = D @ x
+        ws = np.minimum(1.0, delta_s / np.maximum(np.abs(d), 1e-9))
+        M = (A.T @ sp.diags(wd) @ A + lam * (D.T @ sp.diags(ws) @ D) + 1e-9 * sp.eye(K)).tocsc()
+        x_new = spl.spsolve(M, A.T @ (wd * pt))
+        if np.max(np.abs(x_new - x)) < 1e-5:
+            x = x_new
+            break
+        x = x_new
+    # always forward. No tempo limit: where the points say so the map follows,
+    # e.g. a cadenza the sheet counts as 7 beats played in 0.4 s (Hugo); a
+    # duplicated page that made the old alignment rush is removed before this.
+    spb = np.maximum(np.diff(x), 0.005 * np.diff(kb))
+    # before the first / after the last heard beat there is nothing to follow: the
+    # piece's usual tempo, not the last few beats' (Skating's ending vamp)
+    typical = float(np.median(spb / np.diff(kb))) * np.diff(kb)   # seconds per interval
+    first, last = float(pb.min()), float(pb.max())
+    spb = np.where(kb[1:] <= first + 1e-9, typical, spb)
+    spb = np.where(kb[:-1] >= last - 1e-9, typical, spb)
+    x0 = float(np.interp(first, kb, x))      # keep the first heard beat where it is
+    t = np.concatenate([[0.0], np.cumsum(spb)])
+    t += x0 - float(np.interp(first, kb, t))
+    return kb, t
+
+
+
+def _quantize_beat(b):
+    """Nearest 16th or eighth-triplet position."""
+    base = np.floor(b)
+    c = [base + k / 4 for k in range(5)] + [base + k / 3 for k in range(4)]
+    return float(min(c, key=lambda x: abs(x - b)))
+
+
+def _detect_swing(heard, tm, time_sig):
+    """Swung eighths: the off-beat eighths of a simple meter (x.5 beats on the
+    sheet) played consistently late, like 2:1. Returns the played position of the
+    off-beat (0.5 = straight) or None."""
+    if time_sig and time_sig[1] not in (2, 4):
+        return None
+    obs = []
+    for x in heard:
+        b = x["beat"]
+        if abs(b - np.floor(b) - 0.5) < 1e-3 and x["bend"] - b <= 0.5 + 1e-3:
+            fb = float(tm.inverse(x["played"])) - np.floor(b)
+            if 0.3 < fb < 0.85:
+                obs.append(fb)
+    if len(obs) < 24:
+        return None
+    obs = np.array(obs)
+    s = float(np.median(obs))
+    if 0.56 <= s <= 0.75 and np.mean(obs > 0.54) >= 0.65:
+        return round(s, 3)
+    return None
+
+
+def _drop_sparse_rushes(pb, pt, pw, kb, kt):
+    """Points that make the curve rush (> 1.8x the surrounding tempo) on thin
+    evidence (under one heard beat per written beat) are matches to the wrong
+    notes - sheet bars the recording doesn't play there (an ending the
+    performer vamps instead, bars after the recording stops). A dense run (a
+    cadenza the sheet counts in many beats, every note heard) is real. Returns
+    a keep mask, or None when nothing is dropped."""
+    spb = np.diff(kt) / np.diff(kb)      # seconds per beat (knot intervals may be part beats)
+    ref = np.array([np.median(spb[max(0, k - 12):k + 13]) for k in range(len(spb))])
+    fast = spb < ref / 1.8
+    keep = np.ones(len(pb), bool)
+    k = 0
+    while k < len(fast):
+        if not fast[k]:
+            k += 1
+            continue
+        j = k
+        while j + 1 < len(fast) and fast[j + 1]:
+            j += 1
+        a, b = kb[k], kb[j + 1]
+        inside = (pb > a + 1e-6) & (pb < b - 1e-6)
+        if inside.sum() < (b - a):                     # not a densely heard run
+            keep &= ~inside
+            # a rush at the edge of the evidence: the few points past it are the
+            # wrong ones (the last bars matched to notes of earlier ones)
+            tail, head = pb >= b - 1e-6, pb <= a + 1e-6
+            if 0 < tail.sum() <= 8 and pb.max() - b <= 8:
+                keep &= ~tail
+            if 0 < head.sum() <= 8 and a - pb.min() <= 8:
+                keep &= ~head
+        k = j + 1
+    return keep if not keep.all() else None
+
+
+def _sheet_timing(out, time_sig, log, meta=None):
+    """Re-time every note at its written rhythm on a smooth tempo curve fitted
+    to the heard notes (see align(timing="sheet")). Changes out in place;
+    returns (tempo warp, stats) or None when too little was heard."""
+    heard = [x for x in out if x["src"] in ("match", "octave", "pitchfix")]
+    for x in out:
+        x["played"] = x["on"]
+    if len({round(x["beat"], 4) for x in heard}) < 8:
+        log("sheet timing: too few notes heard; keeping the played times")
+        return None
+    lo = min(x["beat"] for x in out) - 1
+    hi = max(x["bend"] for x in out) + 1
+
+    def points(swing=None, skip_offbeats=False):
+        pts = {}
+        for x in heard:
+            b = x["beat"]
+            off = abs(b - np.floor(b) - 0.5) < 1e-3
+            if off and skip_offbeats:
+                continue
+            if off and swing:
+                b = np.floor(b) + swing
+            pts.setdefault(round(b, 4), []).append(x["on"])
+        pb = np.array(sorted(pts))
+        return (pb, np.array([float(np.median(pts[b])) for b in pb]),
+                np.sqrt([min(4, len(pts[b])) for b in pb]))
+
+    # the tempo may change on the beats of the MIDI grid (bar start + whole
+    # beats, the bar's end), so every note lands exactly on its written tick
+    knots = None
+    if meta:
+        ks = [m["start"] + k for m in meta for k in range(int(np.ceil(m["len"] - 1e-6)))]
+        ks.append(meta[-1]["start"] + meta[-1]["len"])
+        b0, b1 = meta[0]["start"], ks[-1]
+        ks += list(np.arange(b0 - 1, lo - 1, -1.0)) + list(np.arange(b1 + 1, hi + 1, 1.0))
+        knots = np.array(ks, float)
+
+    def fit(pb, pt, pw):
+        kb, kt = fit_tempo(pb, pt, pw, lo, hi, knots=knots)
+        for _ in range(3):
+            keep = _drop_sparse_rushes(pb, pt, pw, kb, kt)
+            if keep is None or keep.sum() < 8:
+                break
+            pb, pt, pw = pb[keep], pt[keep], pw[keep]
+            kb, kt = fit_tempo(pb, pt, pw, lo, hi, knots=knots)
+        return kb, kt, pb, pt
+
+    # swing is measured against the beats (off-beat eighths left out of that
+    # fit: they would bend the curve towards themselves)
+    swing = None
+    if not time_sig or time_sig[1] in (2, 4):
+        pb, pt, pw = points(skip_offbeats=True)
+        if len(pb) >= 8:
+            kb, kt, _, _ = fit(pb, pt, pw)
+            swing = _detect_swing(heard, Warp(kb, kt), time_sig)
+    kb, kt, pb, pt = fit(*points(swing))
+    tm = Warp(kb, kt)
+    # a chord the OMR put in the wrong place inside its bar ("moved"): its
+    # played time, put back on the nearest 16th / triplet of the curve
+    moved = {}
+    for x in out:
+        if x["src"] == "moved":
+            moved.setdefault((round(x["beat"], 4), x["hand"]), []).append(x)
+    for xs in moved.values():
+        nb = _quantize_beat(float(tm.inverse(np.median([x["played"] for x in xs]))))
+        for x in xs:
+            x["bend"] += nb - x["beat"]
+            x["beat"] = nb
+
+    def at(b):
+        f = b - np.floor(b)
+        if swing and abs(f - 0.5) < 1e-3:
+            b = np.floor(b) + swing
+        return float(tm(b))
+
+    for x in out:
+        t0, t1 = at(x["beat"]), at(x["bend"])
+        x["on"] = t0
+        x["off"] = t0 + max(0.03, (t1 - t0) - min(0.04, 0.12 * (t1 - t0)))   # a breath before the next
+    res = np.abs(np.interp(pb, kb, kt) - pt) * 1000
+    stats = {"timing": "sheet", "tempo_dev_ms": round(float(np.median(res)), 1),
+             "tempo_dev_p90_ms": round(float(np.percentile(res, 90)), 1),
+             "swing": swing, "moved_chords": len(moved)}
+    log(f"sheet timing: every note at its written rhythm on the recording's tempo curve "
+        f"(heard notes within {stats['tempo_dev_ms']:.0f} ms, 90% within {stats['tempo_dev_p90_ms']:.0f} ms)"
+        + (f"; swing {swing:.2f}" if swing else ""))
+    return tm, stats
+
+
+def _snap_pedal(pedal, onsets, win=0.12):
+    """The pedal's changes, put on the notes they belong to: a release a little
+    before or after a note goes exactly to it (the old harmony stops as the new
+    one sounds), and the re-press follows 60 ms later."""
+    if not pedal or not onsets:
+        return pedal
+    ons = np.asarray(onsets, float)
+
+    def near(t):
+        i = np.searchsorted(ons, t)
+        c = [ons[j] for j in (i - 1, i) if 0 <= j < len(ons) and abs(ons[j] - t) <= win]
+        return min(c, key=lambda o: abs(o - t)) if c else None
+
+    out = []
+    for a, b in sorted(pedal):
+        nb = near(b)
+        b = nb - 0.005 if nb is not None else b
+        if out and a - out[-1][1] < 0.15:          # a quick re-press after a release
+            a = out[-1][1] + 0.06
+        if b - a > 0.05:
+            out.append((a, b))
+    return out
 
 
 def _where(meta, b):
@@ -663,7 +922,7 @@ def _onset_peak(rolls, p, t, placed, win, fps=100, th=0.05):
 
 
 # ---------------------------------------------------------------- tempo map
-def build_grid(meta, warp, t_end, time_sig=None):
+def build_grid(meta, warp, t_end, time_sig=None, exact=False):
     """MIDI beat grid: one point per score beat (plus lead-in / tail / inserted
     beats where the audio has time the sheet doesn't), times from the warp.
     A bar whose OMR length disagrees with how long it lasts in the audio
@@ -675,7 +934,11 @@ def build_grid(meta, warp, t_end, time_sig=None):
     inside the bar, so downbeats stay where the audio put them; a degenerate
     downbeat borrows from the neighbouring beats. Returns times, ticks,
     tempos and time signatures; times are re-derived from the integer
-    set_tempo values, so time <-> tick conversion is exact."""
+    set_tempo values, so time <-> tick conversion is exact.
+
+    exact=True (sheet timing: the warp is already the smooth tempo curve the
+    notes were placed on): every grid beat is the warp at that beat, nothing
+    evened out or inserted, so every note lands on its written tick."""
     den = time_sig[1] if time_sig else 4
     L = _mode_len(meta)
     bounds = np.array([x["start"] for x in meta] + [meta[-1]["start"] + meta[-1]["len"]])
@@ -700,7 +963,12 @@ def build_grid(meta, warp, t_end, time_sig=None):
             elif abs(ra - 1) + 0.05 < abs(ra - ro) or _sig(x["len"], den, exact=True) is None:
                 k = 1   # one bar with wrong voice durations (a cadenza bar too), or
                 # a length no time signature can hold (4 1/6): bar lines would drift
-        if k:
+        if k and exact:   # bar lines for the missed barline, beats from the curve
+            bs = x["start"] + np.arange(int(np.ceil(x["len"] - 1e-6)))
+            T += list(np.asarray(warp(bs), float))
+            q += list(np.diff(np.append(bs, x["start"] + x["len"])))
+            mlen += [Li] * k if abs(k * Li - x["len"]) < 1e-6 else [x["len"]]
+        elif k:
             nb = int(k * Li)
             T += list(TB[i] + dm[i] * np.arange(nb) / nb)
             q += [1.0] * nb
@@ -716,12 +984,13 @@ def build_grid(meta, warp, t_end, time_sig=None):
         k = int(np.argmax(T > 0.05 * (np.arange(len(T)) + 1)))
         T[:k + 1] = np.linspace(0, T[k], k + 1)
     for k in range(1, len(T)):
-        T[k] = max(T[k], T[k - 1] + 0.02 * q[k - 1])
+        T[k] = max(T[k], T[k - 1] + (0.002 if exact else 0.02) * q[k - 1])
     for a, b in zip(starts, starts[1:] + [len(q)]):
-        _even_out(T, q, a, b)
+        if not exact:
+            _even_out(T, q, a, b)
     spq = np.diff(T) / q  # a degenerate downbeat: borrow from the neighbour beats too
-    for i in np.where(spq < 0.5 * np.array([np.median(spq[max(0, k - 8):k + 9])
-                                            for k in range(len(spq))]))[0]:
+    for i in ([] if exact else np.where(spq < 0.5 * np.array([np.median(spq[max(0, k - 8):k + 9])
+                                                              for k in range(len(spq))]))[0]):
         a, b = max(0, i - 4), min(len(q), i + 5)
         _even_out(T, q, a, b, float(np.median(np.diff(T[max(0, i - 8):i + 10]) / q[max(0, i - 8):i + 9])))
     # where the warp itself collapsed (a badly read stretch: whole bars in a few
@@ -729,7 +998,7 @@ def build_grid(meta, warp, t_end, time_sig=None):
     # (time first from the stretched beats nearby, where the warp put it)
     med0 = float(np.median(np.diff(T) / q))
     floor = 0.45 * med0
-    for donor in (1.5 * med0, 2 * floor):
+    for donor in (() if exact else (1.5 * med0, 2 * floor)):
         for i in range(len(q)):
             for h in (4, 8, 16, 32, 64, 128, 256):
                 if (T[i + 1] - T[i]) / q[i] >= 0.99 * floor:
@@ -757,7 +1026,7 @@ def build_grid(meta, warp, t_end, time_sig=None):
         while k < len(q) and qq + 1e-6 < ml:
             d = T[k + 1] - T[k]
             n = 1
-            if d / q[k] > max(2.5 * med[k], DMAX):
+            if not exact and d / q[k] > max(2.5 * med[k], DMAX):
                 n = max(int(np.ceil(d / (q[k] * DMAX))), int(round(d / (q[k] * med[k]))))
             ivs += [(d / n, int(round(TPB * q[k])))] * n
             qq += q[k]
@@ -849,7 +1118,8 @@ def write_midi(res, path, meta, time_sig=None, program=0):
     real times, velocities, CC64 on both hands. Returns the grid."""
     notes, pedal = res["notes"], res["pedal"]
     t_end = max([x["off"] for x in notes] + [b for _, b in pedal] + [0.0])
-    grid = build_grid(meta, res["warp"], t_end, time_sig)
+    grid = build_grid(meta, res["warp"], t_end, time_sig,
+                      exact=(res.get("stats") or {}).get("timing") == "sheet")
     mf = mido.MidiFile(ticks_per_beat=TPB)
     t0 = mido.MidiTrack()
     mf.tracks.append(t0)

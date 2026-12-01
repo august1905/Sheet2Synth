@@ -73,16 +73,19 @@ def _checkpoint(log):
     return CKPT
 
 
-def transcribe(audio_path, log=print, progress=None, check=None, batch=4):
+def transcribe(audio_path, log=print, progress=None, check=None, batch=2):
     """Returns {"notes": [(onset, offset, pitch, vel)], "pedal": [(on, off)],
     "rolls": {"onset", "frame", "velocity"} (frames x 88, 100 fps)}."""
     import torch
     from piano_transcription_inference import PianoTranscription
     from piano_transcription_inference.utilities import RegressionPostProcessor
 
+    prog = progress or (lambda f: None)
     y = load(audio_path)
     log(f"audio: {len(y) / SR:.1f} s")
+    prog(0.02)
     pt = PianoTranscription(device="cpu", checkpoint_path=_checkpoint(log))
+    prog(0.05)
     model = pt.model.eval()
     seg = pt.segment_samples
     n = len(y)
@@ -96,17 +99,18 @@ def transcribe(audio_path, log=print, progress=None, check=None, batch=4):
             o = model(torch.from_numpy(segs[i:i + batch]))
         for k, v in o.items():
             outs.setdefault(k, []).append(v.cpu().numpy())
-        if progress:
-            progress(min(1.0, (i + batch) / len(segs)))
+        prog(0.05 + 0.85 * min(1.0, (i + batch) / len(segs)))   # small batches: steady updates
     od = {k: pt.deframe(np.concatenate(v))[:n // (SR // FPS) + 1] for k, v in outs.items()}
     pp = RegressionPostProcessor(FPS, classes_num=88, onset_threshold=0.3, offset_threshold=0.3,
                                  frame_threshold=0.1, pedal_offset_threshold=0.2)
+    prog(0.93)
     notes, pedal = pp.output_dict_to_midi_events(od)
     notes = sorted((float(e["onset_time"]), float(e["offset_time"]), int(e["midi_note"]),
                     int(min(127, max(1, e["velocity"])))) for e in notes)
     pedal = sorted((float(e["onset_time"]), float(e["offset_time"])) for e in (pedal or []))
     rolls = {k: od[src] for k, src in (("onset", "reg_onset_output"), ("frame", "frame_output"),
                                          ("velocity", "velocity_output")) if src in od}
+    prog(1.0)
     log(f"transcribed: {len(notes)} notes, {len(pedal)} pedal presses")
     return {"notes": notes, "pedal": pedal, "rolls": rolls}
 

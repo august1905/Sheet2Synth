@@ -548,7 +548,7 @@ def test_align_free_picks_the_best_pass(monkeypatch):
         def __call__(self, b):
             return np.asarray(b, float) * 0.5 + 3.0
 
-    def fake(notes, meta, tr, anchors, split, log, check):
+    def fake(notes, meta, tr, anchors, split, log, check, **kw):
         calls.append(anchors)
         matched = [80, 85, 90, 88, 86, 99][len(calls) - 1]
         return {"warp": W(), "offset": 1.0, "stats": {"matched": matched, "dtw_cost": 0.2,

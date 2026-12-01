@@ -362,6 +362,7 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
         log(f"OMR failed on {bad} system(s); see {cdir}")
     if not good:
         raise SystemExit("OMR produced nothing.")
+    good = drop_recaptures(good, log)
 
     # 4. stitch + notation outputs (grid timing)
     read_ts = time_sig is not None
@@ -392,7 +393,7 @@ def _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, an
                             flats=(fifths or 0) <= 0)
     sn = {"schema": 1, "title": title, "source": args.source, "bpm": bpm,
           "key_fifths": fifths, "time": list(time_sig) if time_sig else None,
-          "split": args.split, "notes": notes,
+          "split": args.split, "timing": getattr(args, "timing", "sheet"), "notes": notes,
           "measures": [{"start": m["start"], "len": m["len"], "chunk": m["chunk"],
                         "nominal": m.get("nominal")} for m in meta],
           "anchors": anchors, "source_kind": kind}
@@ -531,6 +532,78 @@ def _run_score_file(args, kind, path, out, work, apath, extra, log, prog, check,
                    tempos=tempos if tempos and len(tempos) > 1 else None, extra=extra)
 
 
+def _system_sig(data):
+    """What a system says, bar by bar: (onset, pitches) of every staff."""
+    out = []
+    for m in data.get("measures") or []:
+        bar = []
+        for st in m.get("staves") or []:
+            if st:
+                bar.append(tuple((round(float(e[0]), 3), tuple(sorted(e[2]))) for e in st.get("events") or []))
+            else:
+                bar.append(None)
+        out.append((round(float(m.get("len") or 0), 3), tuple(bar)))
+    return out
+
+
+def _same_bar(x, y):
+    """Same bar read twice: OMR of two captures of one image differs a little
+    (a rhythm value, one note), so compare the pitches it holds."""
+    if x == y:
+        return True
+    from collections import Counter
+    px = Counter(p for st in x[1] if st for e in st for p in e[1])
+    py = Counter(p for st in y[1] if st for e in st for p in e[1])
+    if not px and not py:
+        return True
+    inter, union = sum((px & py).values()), sum((px | py).values())
+    return union > 0 and inter / union >= 0.75
+
+
+def _same_system(a, b, min_share=0.66):
+    if not a or len(a) != len(b):
+        return False
+    return sum(_same_bar(x, y) for x, y in zip(a, b)) >= min_share * len(a)
+
+
+def drop_recaptures(chunks, log=print):
+    """A run of systems read again right after itself, sooner than its music
+    can be played, is the same page captured twice (a page turn the image
+    comparison missed), not a repeat: drop the second copy. Regression
+    (Skating: a page of 12 bars was captured at 90 s and again at 94-95 s; the
+    performance plays it once, and the alignment crushed 19 bars into 8 s at
+    446 BPM). A repeat the video shows by turning back comes after the music was
+    played and is kept."""
+    ts = [c.get("t") for c in chunks]
+    if len(chunks) < 2 or any(t is None for t in ts):
+        return chunks
+    sig = [_system_sig(c["data"]) for c in chunks]
+    beats = [sum(float(m.get("len") or 0) for m in c["data"].get("measures") or []) for c in chunks]
+    span, total = float(ts[-1]) - float(ts[0]), sum(beats[:-1])
+    if span <= 0 or total <= 0:
+        return chunks       # no display times (sheet files): nothing to tell
+    spb = span / total      # the video's average seconds per beat
+    drop, j = set(), 1
+    while j < len(chunks):
+        hit = 0
+        for L in range(min(j, len(chunks) - j, 4), 0, -1):   # run [j-L, j) shown again as [j, j+L)
+            if all(_same_system(sig[j - L + k], sig[j + k]) for k in range(L)):
+                played, dt = sum(beats[j - L:j]) * spb, float(ts[j]) - float(ts[j - L])
+                # dt > 0.5 s: shown at another moment (identical systems on one page,
+                # a written-out repeat, are shown together: dt = 0, and kept)
+                if 0.5 < dt < 0.6 * played:
+                    hit = L
+                break
+        if hit:
+            drop.update(range(j, j + hit))
+            log(f"system(s) {j + 1}-{j + hit} are the previous {hit} again, {float(ts[j]) - float(ts[j - hit]):.1f} s "
+                f"later (their music takes ~{sum(beats[j - hit:j]) * spb:.0f} s): the same page captured twice, dropped")
+            j += hit
+        else:
+            j += 1
+    return [c for k, c in enumerate(chunks) if k not in drop]
+
+
 def _read(c, res, n_staves):
     """OMR result of a chunk; a system cut off by the frame edge was read as one
     staff, which goes in its own place (bass only -> left hand)."""
@@ -598,10 +671,12 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
                 audio.save(tr, cache)
             audio.write_midi(tr, os.path.join(work, "transcription.mid"))
             prog("align", 0.0)
+            kw = {"timing": sn.get("timing") or "sheet", "time_sig": time_sig,
+                  "progress": lambda f: prog("align", f)}
             if sn.get("anchors"):
-                res = align.align(notes, meta, tr, sn.get("anchors"), sn.get("split", 60), log, check)
+                res = align.align(notes, meta, tr, sn.get("anchors"), sn.get("split", 60), log, check, **kw)
             else:  # a sheet file: no display times to anchor on
-                res = _align_free(notes, meta, tr, sn.get("split", 60), log, check)
+                res = _align_free(notes, meta, tr, sn.get("split", 60), log, check, **kw)
         except (Cancelled, KeyboardInterrupt):
             raise
         except Exception as e:
@@ -689,7 +764,7 @@ def _pace_anchors(res, meta):
     return [(float(x), round(float(y), 3)) for x, y in zip(b, t)]
 
 
-def _align_free(notes, meta, tr, split, log, check, passes=4):
+def _align_free(notes, meta, tr, split, log, check, passes=4, **kw):
     """Alignment without display times (sheet files). Pass 1 renders the score
     at one nominal tempo (its DTW follows 0.5-2x of it, and its free start skips
     a spoken / silent intro); further passes render it at the pace the last
@@ -698,17 +773,22 @@ def _align_free(notes, meta, tr, split, log, check, passes=4):
     The pass matching the most sheet notes wins; it stops after two passes
     without a gain."""
     from . import align
+    outer = kw.pop("progress", None) or (lambda f: None)
+
+    def part(i):   # pass i of at most passes + 1: its own slice of the bar, never backwards
+        return lambda f: outer((i + f) / (passes + 1))
     lines = []
-    best = cur = align.align(notes, meta, tr, [], split, lines.append, check)
+    best = cur = align.align(notes, meta, tr, [], split, lines.append, check, progress=part(0), **kw)
     best_lines, first, misses, done = lines, best["stats"]["matched"], 0, 0
-    for _ in range(passes):
+    for i in range(passes):
         check()
+        outer((i + 1) / (passes + 1))
         anchors = _pace_anchors(cur, meta)
         if len(anchors) < 3 or anchors[-1][1] < 5:
             break
         lines = []
         try:
-            r = align.align(notes, meta, tr, anchors, split, lines.append, check)
+            r = align.align(notes, meta, tr, anchors, split, lines.append, check, progress=part(i + 1), **kw)
         except (Cancelled, KeyboardInterrupt):
             raise
         except Exception as e:  # noqa: BLE001  (keep the result we have)
@@ -792,6 +872,9 @@ def build_parser():
     ap.add_argument("--no-align", action="store_true",
                     help="don't align to the audio: synthesia.mid = grid timing (old behaviour)")
     ap.add_argument("--audio", action="store_true", help=argparse.SUPPRESS)  # now always on
+    ap.add_argument("--timing", choices=("sheet", "performance"), default="sheet",
+                    help="sheet (default): every note at its written rhythm, on the recording's tempo; "
+                         "performance: each heard note when it was played")
     ap.add_argument("--split", type=int, default=60,
                     help="hand split (60 = C4) for extra notes heard in the audio and for "
                          "MusicXML/MIDI notes not on a hand's staff or track")
