@@ -338,9 +338,9 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
     check = check or (lambda: None)
     prog = progress or (lambda f: None)
     n_sheet = len(notes)
-    uniq = {}  # OMR double voices: one key can't be struck twice at once
-    for n in notes:
-        key = (round(n["start"], 4), n["pitch"], n["hand"])
+    uniq = {}  # OMR double voices: one key can't be struck twice at once (not even
+    for n in notes:  # by both hands: the same note read on both staves, cute bar 7)
+        key = (round(n["start"], 4), n["pitch"])
         if key not in uniq or n["dur"] > uniq[key]["dur"]:
             uniq[key] = n
     notes = sorted(uniq.values(), key=lambda n: (n["start"], n["pitch"]))
@@ -552,10 +552,20 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
     # wrong, so it is merged into the held note: a heard note keeps its played
     # release (which already covers the tie), an unheard one holds to the end.
     ends, tied, rep_tie = {}, set(), []
+    # a chord struck again (some of its notes heard re-struck right there) is
+    # repeated, not tied: its unheard notes were missed by the model, not held
+    # (Anomalie bar 22: repeated eighth chords merged into held notes)
+    heard_now, ending = {}, {}
+    for k, x in enumerate(out):
+        if x["vel"] is not None:
+            heard_now.setdefault((x["hand"], round(float(sb[k]), 3)), set()).add(x["pitch"])
+        ending.setdefault((x["hand"], round(float(sb[k] + sd[k]), 3)), set()).add(x["pitch"])
     for k in sorted(range(len(out)), key=lambda k: (sb[k], out[k]["pitch"])):
         x, held = out[k], k
-        root = ends.get((x["hand"], x["pitch"], round(float(sb[k]), 3)))
-        if root is not None and x["vel"] is None:
+        key = (x["hand"], round(float(sb[k]), 3))
+        root = ends.get((x["hand"], x["pitch"], key[1]))
+        restruck = bool(heard_now.get(key, set()) & ending.get(key, set()))
+        if root is not None and x["vel"] is None and not restruck:
             if out[root]["vel"] is None:
                 out[root]["off"] = max(out[root]["off"], x["off"])
             out[root]["bend"] = max(out[root]["bend"], x["bend"])
@@ -583,10 +593,17 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
 
     prog(0.85)
     timing_stats = {"timing": "performance"}
+    meta_out, beat_map = meta, None
     if timing == "sheet":
-        sw = _sheet_timing(out, time_sig, log, meta)
+        meta_r, bmap, fixed = _repair_bars(out, meta, tn, log)
+        sw = _sheet_timing(out, time_sig, log, meta_r)
         if sw is not None:
             warp, timing_stats = sw
+            meta_out, beat_map = meta_r, bmap
+            timing_stats["bars_repaired"] = len(fixed)
+        else:                       # too little heard: the played times stay, so do the bars
+            for x in out:
+                x["beat"], x["bend"] = x.get("_b0", x["beat"]), x["bend"] - (x["beat"] - x.get("_b0", x["beat"]))
 
     # chords that don't sound together (heard notes > 80 ms from their chord):
     # rolled chords do this a little; a wrong match does it a lot
@@ -649,7 +666,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
         f"{len(allp) - len(m)} audio notes ignored; "
         f"MIDI starts at {offset:.2f} s of the audio")
     return {"notes": out, "pedal": pedal, "warp": warp, "offset": offset, "t_cut": t_cut,
-            "stats": stats,
+            "stats": stats, "meta": meta_out, "beat_map": beat_map,
             "report": {"score_only": rep_s, "octave_shifts": octs, "misreads_fixed": rep_fix,
                        "ties_merged": rep_tie,
                        "large_shifts": rep_shift,
@@ -719,13 +736,6 @@ def fit_tempo(pb, pt, pw=None, b_lo=None, b_hi=None, lam=1.0, delta=0.04, delta_
 
 
 
-def _quantize_beat(b):
-    """Nearest 16th or eighth-triplet position."""
-    base = np.floor(b)
-    c = [base + k / 4 for k in range(5)] + [base + k / 3 for k in range(4)]
-    return float(min(c, key=lambda x: abs(x - b)))
-
-
 def _detect_swing(heard, tm, time_sig):
     """Swung eighths: the off-beat eighths of a simple meter (x.5 beats on the
     sheet) played consistently late, like 2:1. Returns the played position of the
@@ -746,6 +756,337 @@ def _detect_swing(heard, tm, time_sig):
     if 0.56 <= s <= 0.75 and np.mean(obs > 0.54) >= 0.65:
         return round(s, 3)
     return None
+
+
+def _snap(q, triplets=True):
+    """Nearest 16th (or triplet 8th) position."""
+    base = np.floor(q)
+    cand = [base + k / 4 for k in range(5)] + ([base + k / 3 for k in range(4)] if triplets else [])
+    return float(min(cand, key=lambda c: abs(c - q)))
+
+
+def _is_triplet(p):
+    return abs(p * 3 - round(p * 3)) < 1e-3 and abs(p * 4 - round(p * 4)) > 1e-3
+
+
+def _overlap(g, c):
+    """How well a played cluster c fits written chord g: the pitches it has
+    (1 each) plus ones a semitone or an octave off (a missed accidental or
+    octave line: 0.3 each, so in chromatic writing the right notes win), and
+    the share of the chord found either way."""
+    exact = len(g & c)
+    near = sum(1 for p in g - c if any(p + d in c for d in (-1, 1, -12, 12)))
+    return exact + 0.3 * near, (exact + near) / max(1, len(g))
+
+
+def _bar_sequence_match(groups, clusters, gpos=None, cpos=None, gaps=None):
+    """Written chords (in order) to played onset clusters (in time order), by
+    the pitches they share, order kept (an LCS): a misread rhythm can't throw
+    it off. A chord counts by how many of its notes are found, so a single
+    unplayed note can't take a full chord's place; between equally good
+    matches, the one played about where it is written in the bar (gpos, cpos:
+    fractions of the bar) wins. Two clusters under 70 ms apart (gaps[j]: from
+    cluster j-1 to j) may be one chord spread out. Returns {group index: [cluster
+    indices]}."""
+    G, C = len(groups), len(clusters)
+
+    def score(i, js):
+        c = set().union(*(clusters[j] for j in js))
+        v, frac = _overlap(groups[i], c)
+        if v <= 0 or frac < 0.3:
+            return -1e9
+        if gpos is not None:
+            v -= 0.1 * abs(gpos[i] - float(np.mean([cpos[j] for j in js])))
+        return v
+
+    sc = np.array([[score(i, [j]) for j in range(C)] for i in range(G)]).reshape(G, C)
+    sc2 = np.full((G, C), -1e9)                  # group i on clusters j-1 and j together
+    if gaps is not None:
+        for j in range(1, C):
+            if gaps[j] < 0.07:
+                for i in range(G):
+                    sc2[i, j] = score(i, [j - 1, j])
+    S = np.zeros((G + 1, C + 1))
+    for i in range(1, G + 1):
+        for j in range(1, C + 1):
+            best = max(S[i - 1, j], S[i, j - 1], S[i - 1, j - 1] + sc[i - 1, j - 1])
+            if j >= 2:
+                best = max(best, S[i - 1, j - 2] + sc2[i - 1, j - 1])
+            S[i, j] = best
+    out, i, j = {}, G, C
+    while i > 0 and j > 0:
+        if sc[i - 1, j - 1] > 0 and abs(S[i, j] - (S[i - 1, j - 1] + sc[i - 1, j - 1])) < 1e-9:
+            out[i - 1] = [j - 1]
+            i, j = i - 1, j - 1
+        elif j >= 2 and sc2[i - 1, j - 1] > 0 and abs(S[i, j] - (S[i - 1, j - 2] + sc2[i - 1, j - 1])) < 1e-9:
+            out[i - 1] = [j - 2, j - 1]
+            i, j = i - 1, j - 2
+        elif S[i - 1, j] >= S[i, j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    return out
+
+
+def _repair_bars(out, meta, tn, log):
+    """Bars the OMR read with a wrong length (a grace note read as a quarter, a
+    rest missing: a 4/4 bar of 7 beats) that the performer plays as a normal
+    bar. Their chords are matched to the recording again, in order, by pitch;
+    where the written positions slipped (a run of chords all played the same
+    distance earlier or later than written) the run moves back by that
+    distance, rounded to a 16th, keeping the written rhythm inside it; a chord
+    nobody played goes with its run. Regression (Anomalie bar 22: the grace note
+    read as a quarter pushed the rest of the bar 3 beats late; its eighth
+    chords came out as a 50 ms stutter). Later bars move by the beats the bar
+    gained or lost. Changes out in place; returns (new meta, beat map
+    old->new, repaired bar numbers)."""
+    for x in out:
+        x["_b0"] = x["beat"]                  # written position, before any bar moves
+    heard = [x for x in out if x["src"] in ("match", "octave", "pitchfix", "moved")]
+    if len(heard) < 8 or not meta:
+        return meta, None, []
+    L0 = float(np.median([m["len"] for m in meta]))
+    pts = {}
+    for x in heard:
+        if x["src"] != "moved":
+            pts.setdefault(round(x["beat"], 4), []).append(x["on"])
+    if len(pts) < 8:
+        return meta, None, []
+    pb = np.array(sorted(pts))
+    pt = np.array([float(np.median(pts[b])) for b in pb])
+    kb, kt = fit_tempo(pb, pt, None, min(x["beat"] for x in out) - 1, max(x["bend"] for x in out) + 1)
+    spb = np.diff(kt) / np.diff(kb)
+    ton = np.array([a[0] for a in tn], float)
+    tp = np.array([a[2] for a in tn], int)
+    starts = np.array([m["start"] for m in meta], float)
+    by_bar = {}
+    for x in out:
+        i = int(np.clip(np.searchsorted(starts, x["beat"] + 1e-6) - 1, 0, len(meta) - 1))
+        by_bar.setdefault(i, []).append(x)
+
+    def heard_at(b):
+        ts = [x["on"] for x in heard if abs(x["_b0"] - b) < 1e-4]
+        return float(np.median(ts)) if ts else None
+
+    # the local tempo a bar is judged by: seconds per beat of the nearest bars
+    # read at their right length, downbeat to heard downbeat. Not the curve: a
+    # misread bar seldom comes alone (Gymnopédie bars 18-20, each read 5 beats
+    # long, its two voices one after the other) and the curve bends to them.
+    good = {}
+    for j, m in enumerate(meta[:-1]):
+        if abs(m["len"] - float(m.get("nominal") or L0)) < 0.25:
+            a, b = heard_at(m["start"]), heard_at(m["start"] + m["len"])
+            if a is not None and b is not None and b > a:
+                good[j] = (b - a) / m["len"]
+
+    def local_spb(i, s0, L):
+        near = [good[j] for j in sorted(good, key=lambda j: abs(j - i)) if j != i][:6]
+        if len(near) >= 2:
+            return float(np.median(near))
+        k = int(np.clip(np.searchsorted(kb, s0), 0, len(spb) - 1))
+        near = np.concatenate([spb[max(0, k - 12):max(0, k - 1)], spb[k + int(L) + 1:k + int(L) + 13]])
+        return float(np.median(near)) if len(near) else float(np.median(spb))
+
+    new_meta, shift, fixed, olds, news = [], 0.0, [], [], []
+    for i, m in enumerate(meta):
+        s0, L = float(m["start"]), float(m["len"])
+        nom = float(m.get("nominal") or L0)
+        xs = by_bar.get(i, [])
+        olds.append(s0)
+        news.append(s0 + shift)
+        newpos = None
+        if abs(L - nom) >= 0.25 and xs:
+            loc = local_spb(i, s0, L)
+            t0 = heard_at(s0)
+            t1 = heard_at(s0 + L) if i + 1 < len(meta) else None
+            if t0 is None:
+                # no downbeat heard: the previous bar's last heard chord plus the
+                # written time left in that bar (the curve itself may rush here:
+                # Skating bar 38, read with an empty first beat)
+                prev = [x for x in heard if s0 - 4 * nom <= x["_b0"] < s0 - 1e-6]
+                if prev:
+                    lastb = max(x["_b0"] for x in prev)
+                    t0 = float(np.median([x["on"] for x in prev if abs(x["_b0"] - lastb) < 1e-4])) + (s0 - lastb) * loc
+            t0 = t0 if t0 is not None else float(np.interp(s0, kb, kt))
+            t1 = t1 if t1 is not None else float(np.interp(s0 + L, kb, kt))
+            beats = (t1 - t0) / loc if loc > 0 else 0
+            if t1 > t0 and abs(beats - nom) < abs(beats - L) and abs(beats - nom) <= 0.35 * nom:
+                newpos, times, _ = _reposition_bar(xs, s0, L, nom, t0, t1, ton, tp)
+        elif xs and L >= 1:
+            # the right length, but a run of chords played well before where it is
+            # written (a note read too long early in the bar, the rest in both
+            # hands a beat late: Sunny bar 12). Only earlier: a held note (a
+            # fermata) makes the rest come later, and that is the performance.
+            t0, t1 = heard_at(s0), (heard_at(s0 + L) if i + 1 < len(meta) else None)
+            loc = local_spb(i, s0, L)
+            if t0 is not None and t1 is not None and t1 > t0 and abs((t1 - t0) / loc - L) <= 0.2 * L:
+                cand, times, offgrid = _reposition_bar(xs, s0, L, L, t0, t1, ton, tp)
+                early = [p for p in times if cand.get(p, p) <= p - 0.5 + 1e-6]
+                # a slip moves a run as a block by a note value: every chord still
+                # apart and on its own grid. A run that had to squeeze to fit is a
+                # flourish played fast (Anomalie bar 42); triplets pushed off the
+                # triplet grid are a swung anticipation (Skating bar 8). The
+                # tempo curve has those.
+                if len(early) >= 2 and len(set(cand.values())) == len(cand) and not offgrid:
+                    newpos, nom = cand, L
+        if newpos is not None:
+            for x in xs:
+                p = round(x["_b0"] - s0, 4)
+                # the tempo fit takes the re-matched times here (the first
+                # matching followed the misread rhythm)
+                if x["src"] in ("match", "octave", "pitchfix", "moved"):
+                    if p in times:
+                        x["on"] = times[p]
+                    else:
+                        x["nofit"] = True
+                e = x["bend"] - s0
+                nb = s0 + shift + newpos[p]
+                if e <= L + 1e-6:
+                    nxt = [newpos[q] for q in newpos if newpos[q] > newpos[p] + 1e-6 and
+                           any(y["hand"] == x["hand"] and abs(y["_b0"] - s0 - q) < 1e-4 for y in xs)]
+                    ne = nb + min(e - p, (min(nxt) - newpos[p]) if nxt else e - p, nom - newpos[p])
+                    ne = max(ne, nb + 0.125)
+                else:                                # held into a later bar
+                    ne = x["bend"] + shift + (nom - L)
+                x["beat"], x["bend"], x["repaired"] = nb, ne, True
+            fixed.append(i + 1)
+            new_meta.append(dict(m, start=s0 + shift, len=nom))
+            shift += nom - L
+        else:
+            for x in xs:
+                x["beat"] += shift
+                x["bend"] += shift
+            new_meta.append(dict(m, start=s0 + shift))
+    if not fixed:
+        return meta, None, []
+    olds.append(float(meta[-1]["start"] + meta[-1]["len"]))
+    news.append(new_meta[-1]["start"] + new_meta[-1]["len"])
+    o, n = np.array(olds), np.array(news)
+
+    def beat_map(b):
+        b = np.asarray(b, float)
+        return np.where(b > o[-1], b + (n[-1] - o[-1]), np.interp(b, o, n))
+    log(f"sheet timing: {len(fixed)} bar(s) read with the wrong length "
+        f"({', '.join(map(str, fixed[:12]))}{'...' if len(fixed) > 12 else ''}) put right from the performance")
+    return new_meta, beat_map, fixed
+
+
+def _reposition_bar(xs, s0, L, nom, t0, t1, ton, tp):
+    """New positions (bar-relative beats) of a misread bar's written onsets,
+    and the played time of each one found in the recording."""
+    groups = {}
+    for x in xs:
+        groups.setdefault(round(x["_b0"] - s0, 4), set()).add(int(x["pitch"]))
+    ps = sorted(groups)
+    top = nom - 0.125
+    want = {q for g in groups.values() for p in g for q in (p, p - 1, p + 1, p - 12, p + 12)}
+    sel = np.where((ton >= t0 - 0.06) & (ton < t1 - 0.03))[0]
+    sel = sel[np.isin(tp[sel], list(want))]
+    clusters, ctimes = [], []
+    for j in sel[np.argsort(ton[sel])]:
+        # a cluster: onsets under 40 ms apart (a grace note 48 ms before its
+        # chord stays apart, Anomalie bar 22); a chord spread wider is two
+        # clusters the matching may join (Skating bar 117)
+        if ctimes and ton[j] - ctimes[-1][-1] < 0.04:
+            clusters[-1].add(int(tp[j]))
+            ctimes[-1].append(float(ton[j]))
+        else:
+            clusters.append({int(tp[j])})
+            ctimes.append([float(ton[j])])
+    gaps = [0.0] + [ctimes[j][0] - ctimes[j - 1][-1] for j in range(1, len(ctimes))]
+    hit = (_bar_sequence_match([groups[p] for p in ps], clusters, [p / L for p in ps],
+                               [(float(np.median(c)) - t0) / (t1 - t0) for c in ctimes], gaps)
+           if clusters else {})
+    times = {ps[g]: float(np.median([t for c in cs for t in ctimes[c]])) for g, cs in hit.items()}
+    played = {p: (t - t0) / (t1 - t0) * nom for p, t in times.items()}
+    # runs of onsets shifted by the same amount (the misreading); each keeps its
+    # written rhythm, moved by its shift rounded to a 16th
+    runs, cur = [], []
+    for p in ps:
+        if p in played:
+            d = played[p] - p
+            if cur and abs(d - np.median([played[q] - q for q in cur])) > 0.2:
+                runs.append(cur)
+                cur = []
+            cur.append(p)
+    if cur:
+        runs.append(cur)
+    # the bar's finest written note value: a slip is a whole number of them (a
+    # run played 1.87 beats early in eighths slipped by 2; a slow piece's chord a
+    # little late, in a bar of beats, is on its beat - Gymnopédie - while in a
+    # bar of 16ths 3/4 of a beat is 3/4 of a beat - Anomalie bar 5)
+    fu = next((u for u in (1.0, 0.5, 1 / 3) if all(abs(p / u - round(p / u)) < 1e-3 for p in ps)), 0.25)
+    newpos, last, offgrid = {}, None, 0
+    for run in runs:
+        m = float(np.median([played[p] - p for p in run]))
+        D = float(np.floor(m / fu + 0.5)) * fu
+        for p in run:
+            v = p + D
+            if abs(_snap(v, _is_triplet(p)) - v) > 1e-6:       # off the grid of its own rhythm
+                v = _snap(v, _is_triplet(p))
+                offgrid += 1
+            v = float(np.clip(v, 0.0, top))
+            if last is not None and v <= newpos[last] + 1e-6:
+                # chords played apart stay apart (a 16th at least); ones played
+                # together share a place. Where a run starts on the place of the
+                # chord just before it (a grace note, played early, kept with
+                # the run before), that one steps back a 16th if it can, so the
+                # run keeps its place.
+                if times[p] - times[last] > 0.04:
+                    before = [newpos[q] for q in newpos if q < last]
+                    back = newpos[last] - 0.25
+                    if (p == run[0] and back >= 0.0 and (not before or back > max(before) + 1e-6)
+                            and v >= newpos[last] - 1e-6):
+                        newpos[last] = back
+                    else:
+                        gap = max(0.25, round((played[p] - played[last]) * 4) / 4)
+                        v = min(newpos[last] + gap, top)
+                v = max(v, newpos[last])
+            newpos[p], last = v, p
+    # chords nobody played go between their played neighbours, in proportion
+    # to where they are written - not with the run before (three bars read as
+    # one, squeezed back to one, piled them all on its last 32nd: Skating bar
+    # 117) - and only into room the played ones leave; else with the chord
+    # before
+    known = sorted(newpos)
+    prev = None
+    for p in ps:
+        if p in newpos:
+            prev = newpos[p]
+            continue
+        a = max((k for k in known if k < p), default=None)
+        b = min((k for k in known if k > p), default=None)
+        tri = _is_triplet(p)                     # a 16th stays a 16th, a triplet a triplet
+
+        def grid(v):
+            return float(np.floor(v / fu + 0.5)) * fu if fu >= 0.5 else _snap(v, tri)
+        # one the first matching heard (a grace note, heard with the chord after
+        # it here) goes where it was played, if there is room
+        own = [x["on"] for x in xs if abs(x["_b0"] - s0 - p) < 1e-4 and t0 - 0.06 <= x.get("on", -1) < t1
+               and x["src"] in ("match", "octave", "pitchfix")]
+        if own:
+            v = grid((float(np.median(own)) - t0) / (t1 - t0) * nom)
+            lo_ = newpos[a] if a is not None else -1e-9
+            hi_ = newpos[b] if b is not None else top + 1e-9
+            if lo_ + 1e-6 < v < hi_ - 1e-6 and (prev is None or v >= prev):
+                newpos[p] = prev = v
+                continue
+        if a is not None and b is not None:
+            v = grid(newpos[a] + (p - a) / (b - a) * (newpos[b] - newpos[a]))
+            v = v if newpos[a] + 1e-6 < v < newpos[b] - 1e-6 else newpos[a]
+        elif a is not None:
+            v = grid(newpos[a] + (p - a) * min(1.0, max(0.0, nom - newpos[a]) / max(L - a, 1e-6)))
+            v = float(np.clip(v, newpos[a], top))
+        elif b is not None:
+            v = grid(newpos[b] - (b - p) * min(1.0, max(0.0, newpos[b]) / max(b, 1e-6)))
+            v = float(np.clip(v, 0.0, newpos[b]))
+        else:
+            v = float(np.clip(grid(p * nom / L), 0.0, top))   # nothing heard: shrink / stretch evenly
+        v = v if prev is None else max(v, prev)
+        newpos[p] = prev = v
+    if ps[0] == 0:
+        newpos[ps[0]] = 0.0
+    return newpos, times, offgrid
 
 
 def _drop_sparse_rushes(pb, pt, pw, kb, kt):
@@ -771,10 +1112,16 @@ def _drop_sparse_rushes(pb, pt, pw, kb, kt):
         inside = (pb > a + 1e-6) & (pb < b - 1e-6)
         if inside.sum() < (b - a):                     # not a densely heard run
             keep &= ~inside
-            # a rush at the edge of the evidence: the few points past it are the
-            # wrong ones (the last bars matched to notes of earlier ones)
+            # a rush at the edge of the evidence: the points past it are the
+            # wrong ones (the last bars matched to notes of earlier ones; a
+            # closing vamp matched to its first bars, the bars before it crammed
+            # into a second: Skating 137-140). At the end that is the last 6% of
+            # the piece; at the start 8 beats (a free intro is real playing:
+            # Ballade's opening).
             tail, head = pb >= b - 1e-6, pb <= a + 1e-6
-            if 0 < tail.sum() <= 8 and pb.max() - b <= 8:
+            near_b = max(8.0, 0.06 * (pb.max() - pb.min()))
+            near_n = max(8, int(0.06 * len(pb)))
+            if 0 < tail.sum() <= near_n and pb.max() - b <= near_b:
                 keep &= ~tail
             if 0 < head.sum() <= 8 and a - pb.min() <= 8:
                 keep &= ~head
@@ -798,6 +1145,8 @@ def _sheet_timing(out, time_sig, log, meta=None):
     def points(swing=None, skip_offbeats=False):
         pts = {}
         for x in heard:
+            if x.get("nofit"):
+                continue
             b = x["beat"]
             off = abs(b - np.floor(b) - 0.5) < 1e-3
             if off and skip_offbeats:
@@ -839,21 +1188,85 @@ def _sheet_timing(out, time_sig, log, meta=None):
             swing = _detect_swing(heard, Warp(kb, kt), time_sig)
     kb, kt, pb, pt = fit(*points(swing))
     tm = Warp(kb, kt)
-    # a chord the OMR put in the wrong place inside its bar ("moved"): its
-    # played time, put back on the nearest 16th / triplet of the curve
+    # notes heard far from where the sheet puts them, compared with the other
+    # hand around them: the OMR misplaced them (a voice read a beat late,
+    # triplets for eighths: Skating bars 8, 16, 24). A real tempo change moves
+    # both hands; a misread voice moves alone. Measured against a stiff curve
+    # (the fitted one bends to meet them: it rushed at 0.09 s/beat there), they
+    # are left out of the fit and go where they were played, like "moved" chords.
+    pb0, pt0, pw0 = points(swing)
+    skb, skt = fit_tempo(pb0, pt0, pw0, lo, hi, lam=40.0, knots=knots)
+    grp = {}
+    for x in heard:
+        if not x.get("nofit"):
+            grp.setdefault((round(x["beat"], 4), x["hand"]), []).append(x)
+    res_g = {}
+    for (b, h), xs in grp.items():
+        ts = [x["played"] for x in xs]
+        if max(ts) - min(ts) <= 0.06:                      # the group agrees with itself
+            res_g[(b, h)] = float(np.median(ts)) - float(np.interp(b, skb, skt))
+    shifted = 0
+    for (b, h), r in res_g.items():
+        other = [v for (b2, h2), v in res_g.items() if h2 != h and abs(b2 - b) <= 1.5]
+        if not other:
+            other = [v for (b2, h2), v in res_g.items() if (b2, h2) != (b, h) and abs(b2 - b) <= 2.0]
+        if not other:
+            continue
+        k = int(np.clip(np.searchsorted(skb, b) - 1, 0, len(skb) - 2))
+        loc = float((skt[k + 1] - skt[k]) / (skb[k + 1] - skb[k]))
+        n = len(grp[(b, h)])
+        if abs(r - float(np.median(other))) > max(0.08, (0.4 if n >= 2 else 0.5) * loc):
+            for x in grp[(b, h)]:
+                x["displaced"] = x["nofit"] = True
+            shifted += 1
+    if shifted:
+        kb, kt, pb, pt = fit(*points(swing))
+        tm = Warp(kb, kt)
+    # a chord the OMR put in the wrong place inside its bar ("moved") and the
+    # displaced ones: their played time, on the nearest 16th / triplet of the curve
     moved = {}
     for x in out:
-        if x["src"] == "moved":
+        if (x["src"] == "moved" or x.get("displaced")) and not x.get("repaired"):
             moved.setdefault((round(x["beat"], 4), x["hand"]), []).append(x)
+    # (a displaced group whose chord-mates in the other hand stayed: those
+    # unheard notes of its group go with it)
+    for x in out:
+        if x["src"] in ("chord", "onset", "warp") and (round(x["beat"], 4), x["hand"]) in moved:
+            moved[(round(x["beat"], 4), x["hand"])].append(x)
+    starts = np.array([m["start"] for m in meta], float) if meta else None
+
+    def on_grid(b):                          # a 16th / triplet of its own bar
+        if starts is None:
+            return _snap(b)
+        i = max(0, int(np.searchsorted(starts, b + 1e-6)) - 1)
+        return float(starts[i] + _snap(b - starts[i]))
+
     for xs in moved.values():
-        nb = _quantize_beat(float(tm.inverse(np.median([x["played"] for x in xs]))))
+        ts = [x["played"] for x in xs if x["src"] not in ("chord", "onset", "warp")]
+        nb = on_grid(float(tm.inverse(np.median(ts or [x["played"] for x in xs]))))
+        if abs(nb - xs[0]["beat"]) > 1.0 + 1e-6:
+            # a voice the OMR slipped is a beat off at most; further, the note
+            # was matched to the same pitch played elsewhere in the bar (season
+            # bar 1's pickup went 2 1/3 beats early; Anomalie bar 13's E3, played
+            # as Eb3 on the beat, went to an E3 of the voicing 2 1/4 beats on).
+            # It keeps its written place.
+            continue
         for x in xs:
             x["bend"] += nb - x["beat"]
             x["beat"] = nb
 
+    # swing only moves the off-beat of beats that move in eighths: a beat with
+    # 16ths or triplets in it keeps its written subdivision (else the 16th after
+    # a swung eighth is squeezed to nothing, cute bar 7)
+    busy = set()
+    for x in out:
+        f = x["beat"] - np.floor(x["beat"])
+        if min(abs(f - 0.25), abs(f - 0.75), abs(f - 1 / 3), abs(f - 2 / 3)) < 1e-3:
+            busy.add(int(np.floor(x["beat"] + 1e-6)))
+
     def at(b):
         f = b - np.floor(b)
-        if swing and abs(f - 0.5) < 1e-3:
+        if swing and abs(f - 0.5) < 1e-3 and int(np.floor(b + 1e-6)) not in busy:
             b = np.floor(b) + swing
         return float(tm(b))
 
@@ -861,6 +1274,7 @@ def _sheet_timing(out, time_sig, log, meta=None):
         t0, t1 = at(x["beat"]), at(x["bend"])
         x["on"] = t0
         x["off"] = t0 + max(0.03, (t1 - t0) - min(0.04, 0.12 * (t1 - t0)))   # a breath before the next
+    _playable(out)
     res = np.abs(np.interp(pb, kb, kt) - pt) * 1000
     stats = {"timing": "sheet", "tempo_dev_ms": round(float(np.median(res)), 1),
              "tempo_dev_p90_ms": round(float(np.percentile(res, 90)), 1),
@@ -869,6 +1283,40 @@ def _sheet_timing(out, time_sig, log, meta=None):
         f"(heard notes within {stats['tempo_dev_ms']:.0f} ms, 90% within {stats['tempo_dev_p90_ms']:.0f} ms)"
         + (f"; swing {swing:.2f}" if swing else ""))
     return tm, stats
+
+
+def _playable(out, merge=0.045, min_len=0.06):
+    """Last guard on what a piano can play. The same key struck twice within
+    45 ms is one note (two readings of it: both staves, a voice the OMR doubled,
+    a chord moved where the note already sounds), kept once with the longer
+    length; and no note is shorter than 60 ms (a grace note the OMR gave a 64th
+    sounds like a click) unless the same key is struck again sooner. Changes
+    out in place (drops merged notes)."""
+    by = {}
+    for k, x in enumerate(out):
+        by.setdefault(x["pitch"], []).append(k)
+    drop = set()
+    for ks in by.values():
+        ks.sort(key=lambda k: out[k]["on"])
+        keep = []
+        for k in ks:
+            if keep and out[k]["on"] - out[keep[-1]]["on"] < merge:
+                a = out[keep[-1]]
+                a["off"] = max(a["off"], out[k]["off"])
+                a["bend"] = max(a.get("bend", 0), out[k].get("bend", 0))
+                if a.get("vel") is None or (out[k].get("vel") or 0) > a["vel"]:
+                    a["vel"] = out[k].get("vel")
+                drop.add(k)
+            else:
+                keep.append(k)
+        for a, b in zip(keep, keep[1:]):
+            xa, xb = out[a], out[b]
+            xa["off"] = min(max(xa["off"], xa["on"] + min_len), xb["on"] - 0.005) if xb["on"] - 0.005 > xa["on"] else xa["off"]
+        if keep:
+            xl = out[keep[-1]]
+            xl["off"] = max(xl["off"], xl["on"] + min_len)
+    if drop:
+        out[:] = [x for k, x in enumerate(out) if k not in drop]
 
 
 def _snap_pedal(pedal, onsets, win=0.12):

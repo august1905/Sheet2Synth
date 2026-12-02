@@ -621,3 +621,116 @@ def test_bars_past_the_last_heard_note_keep_the_pieces_tempo():
     down = sorted({round(x["on"], 4) for x in res["notes"] if x["beat"] % 4 == 0})
     gaps = np.diff(down)
     assert np.allclose(gaps, 2.0, atol=0.03), gaps                # 4 beats x 0.5 s, to the end
+
+
+def _misread_case():
+    """8 bars of 4/4 at 0.5 s/beat: two 16th chords on beats 1 and 2, then a run
+    of 16ths on beats 3-4. Bar 4 is read like Anomalie's bar 22: its grace note
+    as a quarter, which pushed the run 3 beats late (a 7-beat bar)."""
+    meta, notes, tn, s = [], [], [], 0.0
+    for m in range(8):
+        L = 7.0 if m == 3 else 4.0
+        meta.append({"start": s, "len": L, "nominal": 4.0})
+        t0 = 1.0 + 2.0 * m
+        for p_written, p_played in ((0, 0), (0.25, 0.25), (1.0, 1.0), (1.25, 1.25)):
+            for pc in (60, 64, 67):
+                notes.append({"start": s + p_written, "dur": 0.25, "pitch": pc + m % 3, "hand": "R", "measure": m})
+                tn.append((t0 + 0.5 * p_played, t0 + 0.5 * p_played + 0.1, pc + m % 3, 70))
+        run = [72, 74, 76, 77, 79, 77, 76, 74]
+        for k, pc in enumerate(run):
+            pw = (5.0 if m == 3 else 2.0) + 0.25 * k
+            notes.append({"start": s + pw, "dur": 0.25, "pitch": pc, "hand": "R", "measure": m})
+            tn.append((t0 + 0.5 * (2.0 + 0.25 * k), t0 + 0.5 * (2.0 + 0.25 * k) + 0.1, pc, 70))
+        notes.append({"start": s, "dur": 4.0 if m != 3 else 7.0, "pitch": 48 + m % 3, "hand": "L", "measure": m})
+        tn.append((t0, t0 + 1.8, 48 + m % 3, 60))
+        s += L
+    return notes, meta, {"notes": sorted(tn), "pedal": [], "rolls": None}
+
+
+def test_bar_read_with_the_wrong_length_gets_its_rhythm_back():
+    """Regression (Anomalie bar 22): a bar the OMR read 3 beats too long played
+    as a normal bar: its run moves back by those 3 beats with its written 16ths
+    intact, the bar is 4 beats again, later bars follow."""
+    notes, meta, tr = _misread_case()
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, time_sig=(4, 4))
+    assert res["stats"]["bars_repaired"] == 1
+    assert [m["len"] for m in res["meta"]] == [4.0] * 8
+    off = res["offset"]
+    bar4 = sorted({round(x["beat"] - 12.0, 4) for x in res["notes"] if 12.0 <= x["beat"] < 16.0 and x["hand"] == "R"})
+    assert bar4 == [0.0, 0.25, 1.0, 1.25] + [2.0 + 0.25 * k for k in range(8)]
+    for x in res["notes"]:                        # everything where it was played
+        assert abs(x["on"] + off - (1.0 + 0.5 * x["beat"])) < 0.02, x
+    assert all(abs(x["bend"] - x["beat"] - 0.25) < 1e-6 for x in res["notes"] if x["hand"] == "R")
+
+
+def test_repeated_chord_is_not_a_missed_tie():
+    """Regression (Anomalie bar 22): a chord struck twice where the model missed
+    some notes of the second one: those notes are struck again, not merged into
+    held notes (a tie keeps sounding while the other voices move)."""
+    notes, meta, tr = _misread_case()
+    tr["notes"] = [n for n in tr["notes"] if not (n[2] == 64 and abs((n[0] - 1.0) % 2.0 - 0.125) < 1e-6)]
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, time_sig=(4, 4))
+    assert res["stats"]["ties_merged"] == 0
+    second = [x for x in res["notes"] if x["pitch"] == 64 and abs(x["beat"] - 0.25) < 1e-6]
+    assert len(second) == 1
+
+
+def test_three_bars_read_as_one_squeeze_back_without_piling_up():
+    """Regression (Skating bar 117): three 3/4 bars read as one 9-beat bar, played
+    as one bar of eighths with the key's accidentals missed. The chords found in
+    the recording (a semitone off counts) go where they were played; the half
+    notes nobody played go between them on the bar's eighth grid (no 16th the
+    bar never had), not all onto the bar's last 32nd."""
+    s0, xs = 100.0, []
+    written = {0: [74], 2: [63, 66, 73, 78], 2.5: [71, 76], 5: [76], 7: [78, 74],
+               7.5: [71, 76], 8: [78, 74], 8.5: [71, 76]}
+    for p, pcs in written.items():
+        for pc in pcs:
+            xs.append({"_b0": s0 + p, "beat": s0 + p, "bend": s0 + p + 0.5, "pitch": pc, "hand": "R"})
+    played = {2: [63, 66, 73, 78], 2.5: [70, 75], 7: [78, 73], 7.5: [70, 75], 8: [78, 73], 8.5: [70, 75]}
+    at = {2: 0.0, 2.5: 0.5, 7: 1.0, 7.5: 1.5, 8: 2.0, 8.5: 2.5}  # beats, at 0.3 s/beat
+    ton, tp = [], []
+    for p, pcs in played.items():
+        for pc in pcs:
+            ton.append(10.0 + 0.3 * at[p])
+            tp.append(pc)
+    newpos, times, offgrid = align._reposition_bar(xs, s0, 9.0, 3.0, 10.0, 10.9, np.array(ton), np.array(tp))
+    for p, q in at.items():
+        assert newpos[p] == q, (p, newpos)
+    assert newpos[0] == 0.0                       # the unplayed downbeat stays the downbeat
+    assert newpos[5] == 0.5                       # no room on the eighth grid: with the chord before
+    assert offgrid == 0 and max(newpos.values()) <= 2.5
+
+
+def test_a_note_matched_far_across_its_bar_keeps_its_written_place():
+    """Regression (Anomalie bar 13, season bar 1): a sheet note not heard on its
+    beat, matched to the same pitch played 2 1/2 beats later in the bar (another
+    voice's note), stays on its written beat: a misread voice is a beat off at
+    most."""
+    notes, meta, tr = _misread_case()
+    t_bar1 = 1.0 + 2.0                            # bar 2 (index 1) starts here
+    tr["notes"] = [n for n in tr["notes"] if not (n[2] == 49 and abs(n[0] - t_bar1) < 1e-6)]
+    tr["notes"] = sorted(tr["notes"] + [(t_bar1 + 0.5 * 2.5, t_bar1 + 0.5 * 2.5 + 0.3, 49, 60)])
+    res = align.align(notes, meta, tr, [(0.0, 0.8)], log=lambda *a: None, time_sig=(4, 4))
+    bass = [x for x in res["notes"] if x["pitch"] == 49 and x["hand"] == "L" and 4.0 <= x["_b0"] < 8.0]
+    assert len(bass) == 1 and abs(bass[0]["beat"] - 4.0) < 1e-6, bass
+
+
+def test_a_closing_vamp_matched_to_its_first_bars_does_not_cram_the_bars_before():
+    """Regression (Skating bars 137-140): the last page played as a vamp, its
+    bars matched to the first vamp bars heard, so the unplayed bars before them
+    had a few tenths of a second. Those last matches are dropped (they are near
+    the end: the last 6% of the piece), and the bars keep the piece's tempo."""
+    pb = list(np.arange(0.0, 200.0, 0.5))                 # 0.5 s a beat
+    pt = [0.5 * b for b in pb]
+    pb += [203.0, 206.0]                                   # 9 beats in 0.5 s
+    pt += [100.2, 100.35]
+    tail = list(np.arange(209.0, 221.0, 0.5))
+    pb += tail
+    pt += [100.5 + 0.5 * (b - 209.0) for b in tail]
+    pb, pt = np.array(pb), np.array(pt)
+    pw = np.ones(len(pb))
+    kb, kt = align.fit_tempo(pb, pt, pw, -1.0, 222.0)
+    keep = align._drop_sparse_rushes(pb, pt, pw, kb, kt)
+    assert keep is not None
+    assert not keep[pb > 200.0].any() and keep[pb < 199.0].all()

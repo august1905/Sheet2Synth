@@ -29,13 +29,30 @@ def _last(stream_, cls):
     return out
 
 
+def _parse(path):
+    """music21's score of an OMR file. In a file with no time signature (every
+    system but the first), a whole-bar rest keeps the length Audiveris wrote:
+    music21 would make it a bar of its default 4/4. Regression (Skating, 3/4:
+    each bar with a whole-bar rest read as 4 beats)."""
+    from . import omrfix
+    import xml.etree.ElementTree as ET
+    root = omrfix.load(path)
+    if root is not None and root.find(".//time") is None:
+        rests = [r for r in root.iter("rest") if r.get("measure") == "yes"]
+        for r in rests:
+            del r.attrib["measure"]
+        if rests:
+            return converter.parseData(ET.tostring(root, encoding="unicode"), format="musicxml")
+    return converter.parse(path)
+
+
 def read_chunk(paths, n_staves):
     """Return dict with measures + attributes, or None."""
     measures, attrs = [], {"fifths": None, "time": None, "clefs_first": [],
                            "clefs_last": [], "bpm": None}
     for path in paths:
         try:
-            sc = converter.parse(path)
+            sc = _parse(path)
         except Exception:
             continue
         staves = _staff_streams(sc, n_staves)
@@ -65,12 +82,16 @@ def read_chunk(paths, n_staves):
                     num = 1
                 for m in rb.getSpannedElements():
                     endings[id(m)] = num
+            # a bar's length is read before ties are joined: a note tied into the
+            # next bar doesn't make its bar longer (Skating: a chord tied over
+            # the barline made a 3/4 bar 5 beats)
+            lens = [float(m.highestTime) for m in st.getElementsByClass(stream.Measure)]
             try:
                 st = st.stripTies(matchByPitch=True)
             except Exception:
                 pass
             ms = []
-            for m in st.getElementsByClass(stream.Measure):
+            for mi, m in enumerate(st.getElementsByClass(stream.Measure)):
                 ev, chords_ = [], []
                 for n in m.recurse().notes:
                     off = float(n.getOffsetInHierarchy(m))
@@ -85,7 +106,7 @@ def read_chunk(paths, n_staves):
                 lb, rb_ = m.leftBarline, m.rightBarline
                 ms.append({
                     "events": ev, "chords": chords_,
-                    "len": float(m.highestTime),
+                    "len": lens[mi] if mi < len(lens) else float(m.highestTime),
                     "has_content": bool(ev) or bool(list(m.recurse().notesAndRests)),
                     "rep_start": isinstance(lb, bar.Repeat) and lb.direction == "start",
                     "rep_end": isinstance(rb_, bar.Repeat) and rb_.direction == "end",
@@ -294,14 +315,22 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
                 # a missed rest at the start of the bar is the most common OMR slip
                 if 0.24 < deficit <= 1.01 and first < 1e-6:
                     shift = deficit
-            for off, dur, ps, grace in evs:
+            # grace notes before one note are played one after another, just before it
+            n_gr, k_gr = {}, {}
+            for j, (off, dur, ps, grace) in enumerate(evs):
+                if grace or dur <= 0:
+                    k_gr[j] = n_gr.get(off, 0)
+                    n_gr[off] = k_gr[j] + 1
+            for j, (off, dur, ps, grace) in enumerate(evs):
+                g_off = off
                 off += shift
                 if off >= L + 1e-6:
                     continue
                 s = pos + off
                 d = dur
                 if grace or d <= 0:
-                    s, d = max(0.0, s - 0.125), 0.125
+                    g = min(0.125, 0.375 / n_gr[g_off])
+                    s, d = max(0.0, s - (n_gr[g_off] - k_gr[j]) * g), g
                 for p in ps:
                     notes.append({"start": s, "dur": max(0.05, d), "pitch": p,
                                   "hand": hand, "measure": mi})

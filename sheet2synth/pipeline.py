@@ -18,7 +18,7 @@ import time
 import cv2
 import numpy as np
 
-from . import guitar, omr, prefix, score, sheets, video
+from . import guitar, omr, omrfix, prefix, score, sheets, video
 from .sheets import AUDIO_EXTS, IMAGE_EXTS, MIDI_EXTS, MUSICXML_EXTS, PDF_EXTS
 
 CLEF_TH = 0.7
@@ -324,7 +324,8 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
     n_all = max(1, len(chunks))
     prog("omr", 0.0)
     res = omr.run([c["path"] for c in first], odir, log, check=check,
-                  progress=lambda d, n: prog("omr", d / n_all)) if first else {}
+                  progress=lambda d, n: prog("omr", 0.9 * d / n_all)) if first else {}
+    read = dict(res)
     for c in first:
         c["data"] = _read(c, res, args.staves)
         if c["data"]:
@@ -352,7 +353,8 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
                 video.imwrite(c["path"], img)
                 c["clefs"] = list(last_clefs)
         res = omr.run([c["path"] for c in rest], odir, log, check=check,
-                      progress=lambda d, n: prog("omr", (len(first) + d) / n_all))
+                      progress=lambda d, n: prog("omr", 0.9 * (len(first) + d) / n_all))
+        read.update(res)
         for c in rest:
             c["data"] = _read(c, res, args.staves)
 
@@ -371,10 +373,49 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
         if time_sig:
             log(f"time signature not read: {time_sig[0]}/{time_sig[1]} from the bar lengths "
                 "(use --time to set it)")
+    if time_sig:
+        check_bars(good, read, time_sig, odir, args.staves, log, check,
+                   lambda f, detail: prog("omr", 0.9 + 0.1 * f, detail))
     notes, meta, beats = score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
     bpm_read = next((c["data"]["bpm"] for c in good if c["data"].get("bpm")), None)
     return {"good": good, "bad": bad, "notes": notes, "meta": meta, "beats": beats,
             "fifths": fifths, "time_sig": time_sig, "clefs": clefs, "bpm_read": bpm_read}
+
+
+def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, progress=None):
+    """Every bar the OMR read is checked against the meter of its section;
+    systems with bars that don't add up are fixed (omrfix) and read again.
+    progress(fraction, detail) while they are read again."""
+    ts_len = 4.0 * time_sig[0] / time_sig[1]
+    all_meas = [dict(m, chunk=ci) for ci, c in enumerate(good) for m in c["data"]["measures"]]
+    if not all_meas:
+        return
+    nominal = score.section_meters(all_meas, ts_len)
+    per = {}
+    for m, L in zip(all_meas, nominal):
+        per.setdefault(m["chunk"], []).append(L)
+    items, lengths = [], {}
+    for ci, c in enumerate(good):
+        paths = read.get(c["path"]) or []
+        if len(paths) == 1 and per.get(ci):
+            items.append((c["path"], paths[0]))
+            lengths[c["path"]] = max(set(per[ci]), key=per[ci].count)
+    if not items:
+        return
+    # a short first bar (pickup) and a short last bar are written that way
+    protect = {items[0][0]: {0}}
+    protect.setdefault(items[-1][0], set()).add(-1)
+
+    def run_omr(images, out, scale, switches, done=None):
+        return omr.run(images, out, log=lambda *a: None, check=check, scale=scale, switches=switches,
+                       batch=10, progress=done)
+
+    fixed = omrfix.improve(items, lengths, odir, run_omr, log, check, protect, progress)
+    for c in good:
+        if c["path"] in fixed:
+            data = _read(c, {c["path"]: [fixed[c["path"]]]}, n_staves)
+            if data:
+                c["data"] = data
 
 
 def _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, anchors,
@@ -689,7 +730,7 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
     prog("write", 0.0)
     stats = None
     if res:
-        grid = align.write_midi(res, mid, meta, time_sig)
+        grid = align.write_midi(res, mid, res.get("meta") or meta, time_sig)
         back = align.midi_notes(mid)
         err = align.placement_error(res["notes"], back)
         log(f"tempo map: {len(grid['tempos'])} beats, max placement error {err * 1000:.2f} ms")
@@ -759,7 +800,8 @@ def _pace_anchors(res, meta):
     found, shifted to start at 0 (so align's intro cut, min(time) - 1 s, cuts
     nothing). align renders the score at this pace as it does at a video's."""
     b = np.array([m["start"] for m in meta], float)
-    t = np.maximum.accumulate(np.asarray(res["warp"](b), float))
+    bm = res.get("beat_map")          # bars the timing repaired moved the later beats
+    t = np.maximum.accumulate(np.asarray(res["warp"](bm(b) if bm else b), float))
     t -= t.min()
     return [(float(x), round(float(y), 3)) for x, y in zip(b, t)]
 

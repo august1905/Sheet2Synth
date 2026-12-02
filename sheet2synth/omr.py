@@ -66,16 +66,42 @@ def _stage_dir():
     return tempfile.mkdtemp(prefix="s2s_omr_", dir=base)
 
 
+def _scaled_copies(images, folder, scale):
+    """The images resized by `scale` into `folder` (same file names)."""
+    import cv2
+    import numpy as np
+    from .video import imwrite
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for p in images:
+        img = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        q = os.path.join(folder, os.path.basename(p))
+        imwrite(q, img)
+        out.append(q)
+    return out
+
+
 def run(images, out_dir, log=print, batch=25, timeout_per_image=240, progress=None,
-        check=None):
+        check=None, scale=1.0, switches=()):
     """OMR each image; returns {image_path: [mxl paths]} (empty = failed).
-    progress(done, total) after each batch; check() may raise to cancel."""
+    progress(done, total) after each batch; check() may raise to cancel.
+    scale: read the images resized (1.5: a faint staff line or barline is
+    found); switches: Audiveris processing switches to turn on (smallHeads,
+    smallBeams: grace notes)."""
     exe = find_audiveris()
     if not exe:
         raise RuntimeError(
             "Audiveris not found. Install it (free) from "
             "https://github.com/Audiveris/audiveris/releases or set AUDIVERIS=path")
     os.makedirs(out_dir, exist_ok=True)
+    if scale != 1.0:
+        src = dict(zip(_scaled_copies(images, os.path.join(out_dir, "in"), scale), images))
+        res = run(list(src), out_dir, log, batch, timeout_per_image, progress, check, 1.0, switches)
+        return {src[k]: v for k, v in res.items()}
+    consts = []
+    for sw in switches:
+        consts += ["-constant", f"org.audiveris.omr.sheet.ProcessingSwitches.{sw}=true"]
     result = {}
     for i in range(0, len(images), batch):
         part = images[i:i + batch]
@@ -90,7 +116,7 @@ def run(images, out_dir, log=print, batch=25, timeout_per_image=240, progress=No
             for img in part:
                 run_imgs.append(os.path.join(stage, os.path.basename(img)))
                 shutil.copy2(img, run_imgs[-1])
-        cmd = [exe, "-batch", "-export", "-output", run_out, "--"] + run_imgs
+        cmd = [exe, "-batch", "-export", "-output", run_out] + consts + ["--"] + run_imgs
         log(f"OMR {i + 1}-{i + len(part)} of {len(images)}")
         try:
             with open(os.path.join(out_dir, "audiveris.log"), "ab") as lf:
