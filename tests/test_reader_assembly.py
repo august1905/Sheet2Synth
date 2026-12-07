@@ -402,7 +402,9 @@ def test_heads_sliced_by_the_band_edge_are_not_notes():
     il, top = a.il, a.sys.staves[0].top
     assert a.cut_rows == []
     img, ledger = d.image.copy(), d.masks["ledger_line"].copy()
-    xs = [res0.measures[0].x0 + 1.5 * il + k * 2.5 * il for k in range(5)]
+    # (after the opening key and time signature: nothing before them is a note)
+    x_hdr = max([x1 for (x, t, sym, x1, sure, c) in a.time_changes] + [res0.measures[0].x0])
+    xs = [x_hdr + 1.5 * il + k * 2.5 * il for k in range(5)]
     for x in xs:
         cv2.ellipse(img, (int(x), 0), (int(0.6 * il), int(0.5 * il)), -20, 0, 360, 0, -1)
         for y in (1.0 * il, 2.0 * il):          # its own ledger lines (of the staff above)
@@ -617,3 +619,165 @@ def test_pitch_confidence_in_the_report():
     res2, _, _ = assemble.assemble(d)
     ps2 = [n["pconf"] for m in R.report(res2)["measures"] for n in m["notes"]]
     assert len(ps2) == len(ps) and max(b - a for a, b in zip(ps2, ps)) > 0.001
+
+
+# ----------------------------------------------------------------------------- a font the net does not know
+# (Hiromi's "Delusion" in a jazz hand: clefs unread, the bass clef's dots read
+# as small heads, a key accidental missed, time digits read weakly or not at
+# all while the meter changes bar by bar)
+def _without(d, *classes):
+    d.glyphs = [g for g in d.glyphs if not g.cls.startswith(classes)]
+    return d
+
+
+def test_key_signature_read_when_the_clef_is_not():
+    d = _without(toy.engrave(_spec("pitch_key_acc")), "clef_")
+    res, _, _ = assemble.assemble(d)
+    assert res.key == -3
+    _assert_exact(res, d.truth)
+
+
+def test_key_signature_with_an_accidental_the_net_missed():
+    """The key's second sharp unread on both staves: the run goes on where
+    the third one stands (one accidental's width further) -- 4 sharps, not 1."""
+    d = toy.engrave(_spec("sharps_key"))
+    for top in (True, False):
+        keys = sorted([g for g in d.glyphs if g.cls == "acc_sharp" and g.cx < 200 and (g.cy < 300) == top],
+                      key=lambda g: g.cx)
+        d.glyphs.remove(keys[1])
+    res, _, _ = assemble.assemble(d)
+    assert res.key == 4
+    _assert_exact(res, d.truth)
+
+
+def test_heads_before_the_opening_key_signature_are_a_clefs_parts():
+    """A jazz F clef the net does not know, its two dots read as a chord of
+    small heads: nothing before the key signature is a note."""
+    d = _without(toy.engrave(_spec("pitch_key_acc")), "clef_")
+    keyf = [g for g in d.glyphs if g.cls == "acc_flat" and g.cx < 200 and g.cy > 300]
+    x = min(g.x0 for g in keyf) - 1.2 * toy.IL
+    for y in (min(g.cy for g in keyf) - 0.3 * toy.IL, min(g.cy for g in keyf) + 0.7 * toy.IL):
+        d.glyphs.append(detections.Glyph("notehead_small_black", x, y, 0.7 * toy.IL, 0.6 * toy.IL, 0.6))
+    res, _, _ = assemble.assemble(d)
+    assert res.key == -3
+    assert not any(e.graces for m in res.measures for e in m.events if e.kind == "chord")
+    _assert_exact(res, d.truth)
+
+
+DELUSION = {"fifths": -5, "time": (7, 8), "measures": [
+    {"voices": [(1, "r/4. Db5/8 Db5/4."), (2, "Bb2/8 F2/8 C3/8 Db3/8 Gb2/8 Bb2/8 Db3/8")]},
+    {"voices": [(1, "r/4. C5/8 C5/4."), (2, "Ab2/8 Eb2/8 Ab2/8 C3/8 F2/8 Bb2/8 Db3/8")]},
+    {"time": (3, 8), "voices": [(1, "Db5/4."), (2, "Gb2/8 Db2/8 Bb2/8")]},
+    {"time": (7, 8), "voices": [(1, "Eb5/2 r/4."), (2, "Ab2/8 Eb2/8 Ab2/8 C3/8 F2/8 Bb2/8 Db3/8")]},
+    {"voices": [(1, "Db5/2 Bb4/4."), (2, "Gb2/8 Db2/8 Ab2/8 Bb2/8 Eb2/8 F2/8 Gb2/8")]},
+    {"time": (4, 8), "voices": [(1, "C5/2"), (2, "F2/8 Ab2/8 En3/8 Fn3/8")]},
+]}
+
+
+def _weak_time_digits(d, score, drop_bars=()):
+    """Time digits read at `score`; those of the bars in drop_bars not seen."""
+    xs = sorted({round(g.cx) for g in d.glyphs if g.cls.startswith("ts_")})
+    groups = []
+    for x in xs:
+        if not groups or x - groups[-1][-1] > 3 * toy.IL:
+            groups.append([x])
+        else:
+            groups[-1].append(x)
+    gone = [g for k, grp in enumerate(groups) if k in drop_bars for g in grp]
+    d.glyphs = [g for g in d.glyphs if not (g.cls.startswith("ts_") and round(g.cx) in gone)]
+    for g in d.glyphs:
+        if g.cls.startswith("ts_"):
+            g.score = score
+    return d
+
+
+@pytest.mark.parametrize("drop", [(), (2,)])
+def test_meter_left_to_the_notes_when_time_digits_go_unread(drop):
+    """7/8, 3/8, 7/8, 4/8 with every time digit read at 0.35 (seen, not
+    read), and one change not seen at all: each bar takes the meter its
+    notes read in -- no 7/8 bar padded or cut to another meter."""
+    d = _weak_time_digits(toy.engrave(_spec(DELUSION)), 0.35, drop)
+    res, st, _ = assemble.assemble(d)
+    assert [m.cur_time for m in res.measures] == [(7, 8), (7, 8), (3, 8), (7, 8), (7, 8), (4, 8)]
+    _assert_exact(res, d.truth)
+    assert st["meter_unsure"] and (7, 8) in [tuple(t) for t in st["meters"]]
+
+
+def test_time_digit_misread_with_doubt_is_overruled_by_the_notes():
+    """A 3 read as an 8 (8/8 at 0.6, as a jazz 3 was): the bar's notes add
+    up to 3/8, which it takes; a reading the net is sure of stands."""
+    d = toy.engrave(_spec(DELUSION))
+    for g in d.glyphs:
+        if g.cls == "ts_3":
+            g.cls, g.score = "ts_8", 0.6
+    res, _, _ = assemble.assemble(d)
+    assert res.measures[2].cur_time == (3, 8)
+    _assert_exact(res, d.truth)
+    sure = toy.engrave(_spec(DELUSION))
+    res, st, _ = assemble.assemble(sure)
+    assert not st["meter_unsure"]
+    _assert_exact(res, sure.truth)
+
+
+class _Bar:
+    """A bar for the meter settle, its solves scripted: {meter or None: (cost, status, length)}."""
+    def __init__(self, costs, ts_unsure=None):
+        self.costs, self.ts_unsure = costs, ts_unsure
+        self.time = self.time_symbol = self.cur_time = self.length = self.nominal = None
+        self.cost, self.status = 0.0, ""
+
+
+def _settle(bars, carry, meters):
+    """The settle on scripted bars, from `carry` with the piece's `meters` so far."""
+    import types
+    A = assemble.Assembler
+
+    def solve(measures, span, res, t):
+        total = 0.0
+        for k in span:
+            m = measures[k]
+            m.cost, m.status, length = m.costs.get(tuple(t) if t else None, (50.0, "overfull", None))
+            m.length = F(length) if length is not None else None
+            m.cur_time = tuple(t) if t else None
+            total += m.cost
+        return total
+    me = types.SimpleNamespace(state={"time": carry, "meter_unsure": True, "meters": meters},
+                               _solve_span=solve, _fits=A._fits, _meter_of=A._meter_of)
+    res = types.SimpleNamespace(log=[], time=None)
+    for k in range(len(bars)):           # as first read: in the meter carried in
+        solve(bars, [k], res, carry)
+    A._settle_meters(me, bars, res)
+    return [m.cur_time for m in bars]
+
+
+def test_a_bar_bent_to_fit_the_meter_takes_one_it_reads_in_flawlessly():
+    """Bar 32 of Delusion: a 7/8 bar whose 7 went unseen read in the 6/8 before
+    it only by dropping a dot and halving two eighths (cost 8); in 7/8 it
+    reads flawlessly. A bar bent less than a short bar costs keeps the meter,
+    and one that would not read flawlessly in the other meter keeps it too
+    (a misread bar is no meter change)."""
+    bent = {(6, 8): (8.0, "", F(3)), (7, 8): (0.0, "", F(7, 2))}
+    assert _settle([_Bar(bent)], (6, 8), [(7, 8), (6, 8)]) == [(7, 8)]
+    assert _settle([_Bar(bent | {(6, 8): (5.0, "", F(3))})], (6, 8), [(7, 8), (6, 8)]) == [(6, 8)]
+    late = bent | {(7, 8): (0.0, "late", F(7, 2))}
+    assert _settle([_Bar(late)], (6, 8), [(7, 8), (6, 8)]) == [(6, 8)]
+
+
+def test_a_time_signature_inside_a_system_marks_a_change():
+    """Bar 33 of Delusion: a printed 6/8, its 6 read as a 9, in a bar that also
+    reads (a little bent) in the 7/8 before it: it takes 6/8. At a system's
+    start the same time signature may restate a courtesy one: the meter stays."""
+    seven = _Bar({(7, 8): (0.0, "", F(7, 2))})
+    six = {(7, 8): (4.69, "", F(7, 2)), (6, 8): (5.0, "", F(3)), (9, 8): (20.0, "overfull", F(9, 2))}
+    meters = [(7, 8), (6, 8)]
+    assert _settle([seven, _Bar(six, ((9, 8), [(9, 8)]))], (7, 8), meters) == [(7, 8), (6, 8)]
+    assert _settle([_Bar(six, ((9, 8), [(9, 8)]))], (7, 8), meters) == [(7, 8)]
+
+
+def test_a_voice_skipping_time_where_a_time_signature_stands_is_the_wrong_meter():
+    """Bar 86 of Delusion: a printed 6/8 (unread) whose flags the net missed; in
+    8/8 a voice skips time (a gap, cost 3), in 6/8 it reads clean (cost 5.4):
+    where a time signature stands, the gap says the meter is wrong."""
+    bar = _Bar({(7, 8): (9.99, "gap", F(7, 2)), (8, 8): (3.0, "gap", F(4)), (6, 8): (5.36, "", F(3))},
+               (None, []))
+    assert _settle([bar], (7, 8), [(7, 8), (6, 8), (8, 8)]) == [(6, 8)]

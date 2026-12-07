@@ -140,7 +140,7 @@ dropped, unlike a screen recording; the GPU's H.264 encoder is used when there i
 | `pipeline.py` | CLI/orchestration, download video + audio (yt-dlp), OMR passes, alignment, outputs, `run()` / `realign()` with progress + cancel; sheet files and `--recording` |
 | `sheets.py` | PDF / image pages (render, light, deskew, curl, systems), MusicXML and MIDI import |
 | `video.py` | sample frames, dewarp, find staves, remove cursors, normalize to 20 px staff spacing, page/scroll stitching, split at barlines |
-| `prefix.py` | detect a leading clef; draw clef/key/time (Bravura font) where cropped |
+| `prefix.py` | detect a leading clef; draw clef/key/time (Bravura font) in front of cropped systems for Audiveris (the built-in reader carries them from system to system) |
 | `omr.py` | engine choice; the built-in reader, or Audiveris in batches (cancellable) |
 | `reader/` | the built-in sheet reader: staff geometry, ReaderNet (symbols + line masks), assembly, per-bar rhythm solver, MusicXML + `.reader.json` (per-note `pconf`) |
 | `omrfix.py` | the sheet check: bars that don't add up (voices, split bars, re-reads) |

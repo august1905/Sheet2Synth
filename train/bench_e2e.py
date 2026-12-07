@@ -41,6 +41,8 @@ SONGS = {   # name -> finished song folder (read only)
     "season": os.path.join(QA, "season the music\U0001f9c2"),
     "sunny": os.path.join(QA, "sunny"),
     "skating": os.path.join(ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
+    # jazz hand font, meter changing bar by bar (7/8 6/8 3/8 4/8 3/4 4/4), key changes
+    "delusion": os.path.join(ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
 }
 LOCAL_VIDEO = {"cute": os.path.join(ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
 STATS = ("score_notes", "matched_pct", "score_only", "misreads_fixed", "moved_in_bar", "octave_shifts",

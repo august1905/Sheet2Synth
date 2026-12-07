@@ -179,6 +179,20 @@ def _frac(L):
     return Fraction(L).limit_denominator(96)
 
 
+def len_at(L, i):
+    """The length bar i should fill: L is one length (quarters) for the whole
+    system, or one per bar (a bar past the list: the list's most common)."""
+    if isinstance(L, (list, tuple)):
+        if 0 <= i < len(L):
+            return L[i]
+        return max(set(L), key=L.count) if L else None
+    return L
+
+
+def _common(L):
+    return len_at(L, -1) if isinstance(L, (list, tuple)) else L
+
+
 def fits(stat, L):
     return L is not None and stat["len"] == _frac(L)
 
@@ -479,6 +493,8 @@ def merge_split(root, L, protect=()):
     beat 1, left the bass and the melody's first note in one bar and the
     chord and the rest of the melody in the next). Returns, in order, the
     index i of each bar that took in bar i + 1 (numbering at that moment).
+    L: one length, or one per bar (a list: only two bars that should have
+    the same length are joined, and the list loses the second's entry).
     protect: bar indexes never merged (negative: from the end)."""
     merged = []
     i = 0
@@ -490,15 +506,19 @@ def merge_split(root, L, protect=()):
         prot = {k if k >= 0 else n + k for k in protect}
         st = bar_stats(root)
         joined = None
+        Li, Lj = len_at(L, i), len_at(L, i + 1)
         if (i not in prot and i + 1 not in prot and st[i]["notes"] and st[i + 1]["notes"]
-                and not bar_ok(root, i, st[i], L) and not bar_ok(root, i + 1, st[i + 1], L)):
-            joined = _try_join(pm, i, L)
+                and Li is not None and Lj is not None and abs(Li - Lj) < 1e-6
+                and not bar_ok(root, i, st[i], Li) and not bar_ok(root, i + 1, st[i + 1], Lj)):
+            joined = _try_join(pm, i, Li)
         if joined:
             for (p, ms, _), a in zip(pm, joined):
                 ms[i][:] = list(a)
                 ms[i].set("width", a.get("width"))
                 p.remove(ms[i + 1])
             merged.append(i)
+            if isinstance(L, list) and i + 1 < len(L):
+                del L[i + 1]
         i += 1
     return merged
 
@@ -904,35 +924,44 @@ def _join_spans(spans, joins):
 
 
 def expected_lengths(root, L):
-    return [L] * len(bar_stats(root))
+    """One length per bar of root (L: one length, or one per bar already)."""
+    return [len_at(L, i) for i in range(len(bar_stats(root)))]
 
 
 def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, progress=None,
             variants=VARIANTS):
     """items: [(image path, mxl path)] of the systems; lengths: the bar length
-    (quarters) each system should have; run_omr(images, out_dir, scale,
+    (quarters) each system should have, or a list with one per bar (a
+    system with 3/8, 4/8 and 7/8 bars); run_omr(images, out_dir, scale,
     switches, done) -> {image: [mxl]} runs Audiveris, calling done(n, total)
     as it goes. Returns {image: fixed path} for the systems that changed, and
     writes omr/fixes.txt. progress(fraction, detail) during the re-reads.
     variants: the re-reads [(name, scale, switches)] (() = none: only the
     voice fix and the false-barline merge)."""
     out, report, todo, roots, prot, voiced, joins = {}, [], [], {}, {}, set(), {}
+    lens = {}   # per system: its lengths, per bar of the first reading after its joins
 
     def bad_bars(root, img):
-        return [i for i, s in enumerate(bar_stats(root)) if s["notes"] > 0
-                and i not in prot.get(img, ()) and not bar_ok(root, i, s, lengths[img])]
+        st = bar_stats(root)
+        L = lens[img]
+        if isinstance(L, list) and len(st) != len(bar_stats(roots[img])):
+            L = _common(L)   # another reading's barlines: the system's most common length
+        return [i for i, s in enumerate(st) if s["notes"] > 0
+                and i not in prot.get(img, ()) and not bar_ok(root, i, s, len_at(L, i))]
 
     def tidy(root, L, img):
-        """The voice fix and the false-barline merge; returns (fixed, merged)."""
-        fixed = fix_voices(root, expected_lengths(root, L))
-        return fixed, merge_split(root, L, (protect or {}).get(img, ()))
+        """The voice fix and the false-barline merge; returns (fixed, merged,
+        the lengths per bar after the merge)."""
+        L = expected_lengths(root, L)
+        fixed = fix_voices(root, L)
+        return fixed, merge_split(root, L, (protect or {}).get(img, ())), L
 
     for img, mxl in items:
         L = lengths.get(img)
         root = load(mxl) if mxl else None
         if root is None or not L:
             continue
-        fixed, joins[img] = tidy(root, L, img)
+        fixed, joins[img], lens[img] = tidy(root, L, img)
         n = len(bar_stats(root))
         prot[img] = {i if i >= 0 else n + i for i in (protect or {}).get(img, ())}
         roots[img] = root
@@ -988,7 +1017,7 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
             check()
         for img in todo:
             mxl = dict(items)[img]
-            L = lengths[img]
+            L = _common(lengths[img])   # (the re-reads have their own barlines)
             rd = [{"name": "first", "root": roots[img], "book": book_of(mxl),
                    "small": False, "joins": joins[img]}]
             for name, scale, switches in variants:
@@ -1002,7 +1031,10 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
                 r["spans"] = _join_spans(bar_spans(r["book"]), r["joins"])
                 if r["spans"] is not None and len(r["spans"]) != len(bar_stats(r["root"])):
                     r["spans"] = None
-            root, rep = choose(rd, L, prot.get(img, ()))
+            # (a bar that fills its own length, a 3/8 bar in 7/8, is kept)
+            st0 = bar_stats(roots[img])
+            own = {i for i, s in enumerate(st0) if bar_ok(roots[img], i, s, len_at(lens[img], i))}
+            root, rep = choose(rd, L, set(prot.get(img, ())) | own)
             if rep or img in voiced:
                 out[img] = root
             if rep:

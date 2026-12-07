@@ -342,12 +342,15 @@ _CLEF_STATE = {"treble": ("G", 2, 0), "bass": ("F", 4, 0)}
 def _reader_pass(chunks, layout, args, odir, fifths, time_sig, clefs, log, prog, check,
                  engine="reader"):
     """The homemade reader on every chunk in order, carrying clefs, key,
-    time, ties and ottava lines from one system to the next. A chunk without
-    its own clef gets the clef + key + time in effect drawn in front (as for
-    Audiveris), so both engines read the same image. Engine "both" (or
-    Audiveris installed and a whole page to read): Audiveris reads the
-    whole pages (the reader reads one system at a time) and the systems the
-    reader could not read."""
+    time, ties and ottava lines from one system to the next. It reads each
+    chunk as it is: a chunk without its own clef takes the clef, key and
+    time carried in. (A clef + key + time drawn in front, as for Audiveris,
+    stands before the system's own when the clef check misses a clef in a
+    font it does not know -- Hiromi's "Delusion": every system then read
+    two key and time signatures.) Engine "both" (or Audiveris installed and
+    a whole page to read): Audiveris reads the whole pages (the reader reads
+    one system at a time) and the systems the reader could not read, with
+    the prefix drawn in."""
     S = video.CANON_S
     has_aud = omr.find_audiveris() is not None
     st = {}
@@ -366,20 +369,20 @@ def _reader_pass(chunks, layout, args, odir, fifths, time_sig, clefs, log, prog,
         if not all(vis):   # staff-indexed carries don't map onto a cut system
             st.pop("ties", None)
             st.pop("ottava", None)
-        if not c["has_clef"] and layout is not None:
-            cl = [_clef_word(x) for x in st["clefs"]]
-            tops = c.get("tops") or layout.tops
-            pre = prefix.build_prefix(c["img"].shape[0], [x for x, v in zip(tops, vis) if v], S, cl,
-                                      st.get("fifths") or 0,
-                                      tuple(st["time"]) if st.get("time") else None)
-            c["path"] = c["path"].replace(".png", "_p.png")
-            video.imwrite(c["path"], np.hstack([pre, c["img"]]))
-            c["clefs"] = cl
         page_to_aud = bool(c.get("whole_page")) and has_aud
         res = {} if page_to_aud else omr.read([c["path"]], odir, log, check=check, state=st)
         if page_to_aud or (engine == "both" and not res.get(c["path"])):
             if not page_to_aud:
                 log(f"reader: {os.path.basename(c['path'])} not read; Audiveris reads it")
+            if not c["has_clef"] and layout is not None:
+                cl = [_clef_word(x) for x in st["clefs"]]
+                tops = c.get("tops") or layout.tops
+                pre = prefix.build_prefix(c["img"].shape[0], [x for x, v in zip(tops, vis) if v], S, cl,
+                                          st.get("fifths") or 0,
+                                          tuple(st["time"]) if st.get("time") else None)
+                c["path"] = c["path"].replace(".png", "_p.png")
+                video.imwrite(c["path"], np.hstack([pre, c["img"]]))
+                c["clefs"] = cl
             res = omr.run([c["path"]], odir, log, check=check)
         read.update(res)
         new = iter(st.get("clefs") or [])
@@ -485,19 +488,22 @@ def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, prog
     (by Audiveris, with other settings; engine "reader": not read again).
     progress(fraction, detail) while they are read again."""
     ts_len = 4.0 * time_sig[0] / time_sig[1]
-    all_meas = [dict(m, chunk=ci) for ci, c in enumerate(good) for m in c["data"]["measures"]]
+    all_meas = score.bars_with_meters(good)
     if not all_meas:
         return
-    nominal = score.section_meters(all_meas, ts_len)
     per = {}
-    for m, L in zip(all_meas, nominal):
-        per.setdefault(m["chunk"], []).append(L)
+    for m, L in zip(all_meas, score.bar_nominals(all_meas, ts_len)):
+        per.setdefault(m["chunk"], {})[m.get("index", len(per.get(m["chunk"], {})))] = L
     items, lengths = [], {}
     for ci, c in enumerate(good):
         paths = read.get(c["path"]) or []
         if len(paths) == 1 and per.get(ci):
+            # one length per bar of the MusicXML (an empty bar, left out of the
+            # stitch: the system's most common one)
+            ls = list(per[ci].values())
+            common = max(set(ls), key=ls.count)
             items.append((c["path"], paths[0]))
-            lengths[c["path"]] = max(set(per[ci]), key=per[ci].count)
+            lengths[c["path"]] = [per[ci].get(i, common) for i in range(max(per[ci]) + 1)]
     if not items:
         return
     # a short first bar (pickup) and a short last bar are written that way

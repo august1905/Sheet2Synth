@@ -41,6 +41,22 @@ TUPLET_N = {"tuplet_2": 2, "tuplet_3": 3, "tuplet_4": 4, "tuplet_5": 5, "tuplet_
 OTTAVA = {"ottava_8va": 1, "ottava_8vb": -1, "ottava_15ma": 2, "ottava_15mb": -2}
 C_OVERFULL = 15.0     # a bar that only reads longer than its time signature
 C_SPLIT = 1.0         # reading a one-voice-looking staff as two voices
+# time signatures: a digit the net is less sure of than TS_SURE leaves the
+# meter to the notes; one seen at TS_SEEN marks that a time signature is
+# printed there at all (fonts the net knows read 0.9+; a jazz font's 6 read
+# as a 9 at 0.67, its 7 at 0.2)
+TS_SURE = 0.75
+TS_SEEN = 0.3
+TS_WEAK = 0.15
+# changing meter at a bar (_settle_meters, once time signatures go unread):
+# to one the piece used before or a new one, where a time signature is seen
+# and where none is
+P_SEEN_KNOWN, P_SEEN_NEW = 0.5, 2.0
+P_HIDDEN_KNOWN, P_HIDDEN_NEW = 3.0, 10.0
+P_PRINTED_SAME = 1.0   # keeping the meter where a time signature is printed (it marks a change)
+# a key signature on a staff whose clef went unread starts after the clef's
+# room: up to this many spaces after the staff's start
+KEY_REACH_NO_CLEF = 7.5
 
 
 def bottom_diatonic(clef):
@@ -468,6 +484,37 @@ class Assembler:
 
     # ------------------------------------------------------------------ clefs, keys, times
     def _clefs_keys_times(self):
+        self._clefs_keys_times_once()
+        if self._drop_header_heads():
+            self._clefs_keys_times_once()
+
+    def _drop_header_heads(self):
+        """Nothing before a system's opening key or time signature is a note:
+        heads there are parts of a clef the net does not know (a jazz F
+        clef's two dots read as a chord of small heads). True if any went."""
+        il = self.il
+        drop = set()
+        for s in range(self.n):
+            x_start = self.sys.staves[s].x0
+            x_bar = min((b["x0"] for b in self.bars if b["x0"] > x_start + 2 * il), default=1e9)
+            xs = [g.x0 for g in self.glyphs("acc_", min_score=0.35)
+                  if id(g) in self.keysig_ids and self.staff_of(g.cx, g.cy) == s and g.cx < x_bar]
+            xs += [x - 0.6 * il for (x, t, sym, x1, sure, c) in self.time_changes
+                   if x < x_bar and (t is not None or sure is False)]
+            # (the opening key or time signature starts right after the clef:
+            # a time-digit look-alike further on is no header)
+            if not xs or min(xs) > x_start + (KEY_REACH_NO_CLEF + 2) * il:
+                continue
+            x_hdr = min(xs)
+            for h in self.heads:
+                if h.staff == s and h.x < x_hdr:
+                    drop.add(id(h))
+        if not drop:
+            return False
+        self.heads = [h for h in self.heads if id(h) not in drop]
+        return True
+
+    def _clefs_keys_times_once(self):
         il = self.il
         st = self.sys.staves
         # first "musical" x of each staff: first head or rest
@@ -525,7 +572,9 @@ class Assembler:
             anchors.append((st[s].x0, s, "start"))
         found = {}
         for (xa, s, kind) in sorted(anchors):
-            run = self._key_run(accs, s, xa)
+            # a clef the net did not read still takes its room before the key
+            reach = KEY_REACH_NO_CLEF if kind == "start" and not self.printed_clef[s] else 1.6
+            run = self._key_run(accs, s, xa, reach)
             if run is None:
                 continue
             fifths, ids, xend, nat, glyphs = run
@@ -578,10 +627,17 @@ class Assembler:
                 self.keysig_ids |= t[3]
             self.key_changes.append((xa, fifths, xend))
         self.key_changes.sort()
-        # time signatures
-        tsg = [g for g in self.glyphs("ts_", min_score=0.4)]
+        # time signatures: digits stacked on each staff at one x. One the
+        # net reads for sure sets the meter; one it reads weakly, or only
+        # sees, is printed there but leaves the meter to the bars' notes
+        # (_settle_meters)
+        weak = sorted(self.glyphs("ts_", min_score=TS_WEAK), key=lambda g: -g.score)
+        best = []                  # one glyph per spot: the class the net is surest of
+        for g in weak:
+            if not any(abs(g.cx - k.cx) < 0.5 * il and abs(g.cy - k.cy) < 0.5 * il for k in best):
+                best.append(g)
         clusters = []
-        for g in sorted(tsg, key=lambda g: g.cx):
+        for g in sorted(best, key=lambda g: g.cx):
             s = self.staff_of(g.cx, g.cy)
             for c in clusters:
                 if c["staff"] == s and abs(c["x"] - g.cx) <= 1.6 * il:
@@ -590,43 +646,64 @@ class Assembler:
                     break
             else:
                 clusters.append({"staff": s, "x": g.cx, "g": [g]})
-        times = []
+        times = []                 # (x, staff, (num, den) or None, symbol, x end, score, readings)
         for c in clusters:
             s = st[c["staff"]]
-            if any(g.cls in ("ts_common", "ts_cut") for g in c["g"]):
-                g = next(g for g in c["g"] if g.cls in ("ts_common", "ts_cut"))
-                times.append((g.cx, c["staff"], (4, 4) if g.cls == "ts_common" else (2, 2),
-                              "common" if g.cls == "ts_common" else "cut", g.x1))
+            x_lo, x_hi = min(g.x0 for g in c["g"]), max(g.x1 for g in c["g"])
+            # every digit the net considers anywhere in it: the readings to try
+            alls = [g for g in weak if self.staff_of(g.cx, g.cy) == c["staff"] and x_lo <= g.cx <= x_hi
+                    and g.cls[3:].isdigit()]
+            ups = {int(g.cls[3:]) for g in alls if g.cy < s.mid_at(g.cx)}
+            los = {int(g.cls[3:]) for g in alls if g.cy >= s.mid_at(g.cx)}
+            cands = {(a, b) for a in ups for b in los if a > 0 and b in (2, 4, 8, 16)}
+            seen = max(g.score for g in c["g"])
+            strong = [g for g in c["g"] if g.score >= 0.4]
+            t, sym, score = None, None, seen
+            symg = [g for g in strong if g.cls in ("ts_common", "ts_cut")]
+            if symg:
+                g = max(symg, key=lambda g: g.score)
+                t, sym = ((4, 4), "common") if g.cls == "ts_common" else ((2, 2), "cut")
+                score = g.score
+            else:
+                up = [g for g in strong if g.cy < s.mid_at(g.cx) and g.cls[3:].isdigit()]
+                lo = [g for g in strong if g.cy >= s.mid_at(g.cx) and g.cls[3:].isdigit()]
+                if up and lo:
+                    num = int("".join(g.cls[3:] for g in sorted(up, key=lambda g: g.cx)))
+                    den = int("".join(g.cls[3:] for g in sorted(lo, key=lambda g: g.cx)))
+                    if num > 0 and den in (1, 2, 4, 8, 16, 32):
+                        t, score = (num, den), min(g.score for g in up + lo)
+            if t is None and seen < TS_SEEN:
                 continue
-            up = [g for g in c["g"] if g.cy < s.mid_at(g.cx)]
-            lo = [g for g in c["g"] if g.cy >= s.mid_at(g.cx)]
-            if not up or not lo:
-                continue
-            num = int("".join(g.cls[3:] for g in sorted(up, key=lambda g: g.cx)))
-            den = int("".join(g.cls[3:] for g in sorted(lo, key=lambda g: g.cx)))
-            if num <= 0 or den not in (1, 2, 4, 8, 16, 32):
-                continue
-            times.append((float(c["x"]), c["staff"], (num, den), None, max(g.x1 for g in c["g"])))
+            times.append((float(c["x"]), c["staff"], t, sym, x_hi, score, cands))
         # one per x position (agree across staves)
         tchanges = {}
-        for x, s, t, sym, x1 in times:
-            k = round(x / (2 * il))
-            tchanges.setdefault(k, []).append((x, s, t, sym, x1))
-        self.time_changes = []
+        for v in times:
+            tchanges.setdefault(round(v[0] / (2 * il)), []).append(v)
+        self.time_changes = []     # (x, (num, den) or None, symbol, x end, sure, readings to try)
+        from collections import Counter
         for k, lst in sorted(tchanges.items()):
-            from collections import Counter
-            cnt = Counter((t, sym) for _, _, t, sym, _ in lst)
-            (t, sym), _ = cnt.most_common(1)[0]
             x = float(np.mean([v[0] for v in lst]))
-            self.time_changes.append((x, t, sym, max(v[4] for v in lst)))
+            x1 = max(v[4] for v in lst)
+            cands = set().union(*(v[6] for v in lst))
+            read = [v for v in lst if v[2] is not None]
+            if read:
+                cnt = Counter((v[2], v[3]) for v in read)
+                (t, sym), _ = cnt.most_common(1)[0]
+                # every staff that reads one reads the same, clearly
+                sure = len(cnt) == 1 and min(v[5] for v in read) >= TS_SURE
+                cands.add(t)
+            else:
+                t, sym, sure = None, None, False
+            self.time_changes.append((x, t, sym, x1, sure, sorted(cands)))
 
-    def _key_run(self, accs, s, xa):
-        """Key signature starting right after x = xa on staff s: (fifths, glyph ids, x end) or None."""
+    def _key_run(self, accs, s, xa, reach=1.6):
+        """Key signature starting right after x = xa on staff s (its first
+        accidental within `reach` spaces): (fifths, glyph ids, x end) or None."""
         il = self.il
         st = self.sys.staves[s]
-        cand = sorted((g for g in accs if self.staff_of(g.cx, g.cy) == s and xa - 0.3 * il < g.x0 < xa + 12 * il),
-                      key=lambda g: g.cx)
-        if not cand or cand[0].x0 > xa + 1.6 * il:
+        cand = sorted((g for g in accs if self.staff_of(g.cx, g.cy) == s
+                       and xa - 0.3 * il < g.x0 < xa + (reach + 10.4) * il), key=lambda g: g.cx)
+        if not cand or cand[0].x0 > xa + reach * il:
             return None
         clef = self.clef_at(s, xa + 1)
         shift = bottom_diatonic(clef) - bottom_diatonic(("G", 2, 0))   # bass: -12 -> steps +... (mod 7)
@@ -648,7 +725,8 @@ class Assembler:
         last_x = xa
         i = 0
         # naturals first (cancellation), then sharps or flats
-        while i < len(cand) and cand[i].cls == "acc_natural" and cand[i].x0 - last_x < 1.6 * il:
+        while (i < len(cand) and cand[i].cls == "acc_natural"
+               and cand[i].x0 - last_x < (reach if last_x == xa else 1.6) * il):
             ids.add(id(cand[i]))
             last_x = cand[i].x1
             nat += 1
@@ -677,10 +755,24 @@ class Assembler:
             # the first accidental may stand off from the clef, barline or
             # cancelling naturals; the key's own accidentals are packed (edge
             # gaps up to ~0.3 space): one further off is a note's accidental
-            if g.x0 - last_x > (1.6 if kind is None else 0.8) * il:
+            gap = g.x0 - last_x
+            # one further off by an accidental's width, standing where the
+            # key's accidental after next goes: the one between went unread
+            far = gap > (reach if kind is None and last_x == xa else 1.6 if kind is None else 0.8) * il
+            if far and (kind is None or gap > 2.2 * il):
                 break
             sf = st.step_f(g.cx, g.cy + ACC_YREF.get(g.cls, 0) * g.h)
-            if g.cls == "acc_sharp" and kind in (None, "s"):
+            if far:
+                seq, n_k = (sh, n_sh) if kind == "s" else (fl, n_fl)
+                if (g.cls == ("acc_sharp" if kind == "s" else "acc_flat") and n_k + 1 < 7
+                        and abs(sf - seq[n_k + 1]) <= 0.7):
+                    if kind == "s":
+                        n_sh += 2
+                    else:
+                        n_fl += 2
+                else:
+                    break
+            elif g.cls == "acc_sharp" and kind in (None, "s"):
                 if n_sh < 7 and abs(sf - sh[n_sh]) <= 0.7:
                     n_sh += 1
                     kind = "s"
@@ -1897,7 +1989,7 @@ class Assembler:
         k0 = [kc for kc in self.key_changes if kc[0] < x_first]
         res.key = k0[-1][1] if k0 else state.get("fifths")
         res.printed_key = bool(k0)
-        t0 = [tc for tc in self.time_changes if tc[0] < x_first]
+        t0 = [tc for tc in self.time_changes if tc[0] < x_first and tc[1] is not None]
         if t0:
             res.time, res.time_symbol, res.printed_time = t0[-1][1], t0[-1][2], True
         else:
@@ -1913,12 +2005,13 @@ class Assembler:
         for mi, (x0, x1, lb, rb) in enumerate(bounds):
             m = Measure(x0=x0, x1=x1)
             # time / key changes at the start of this measure
-            for (xt, t, sym, xe) in self.time_changes:
+            for (xt, t, sym, xe, sure, cands) in self.time_changes:
                 if (mi == 0 and xt < x1 and xt < x_first) or (mi > 0 and x0 - 0.5 * il <= xt < x1
                                                                 and xt < self._first_x_in(x0, x1)):
-                    if mi > 0 or not res.printed_time or True:
+                    if t is not None:
                         m.time, m.time_symbol = t, sym
-                    cur_time = t
+                        cur_time = t
+                    m.ts_unsure = None if sure else (t, cands)
             for (xa, f, xe) in self.key_changes:
                 if mi > 0 and x0 - 0.5 * il <= xa < x1 and xa < self._first_x_in(x0, x1):
                     m.key = f
@@ -2037,6 +2130,7 @@ class Assembler:
                     m.nominal, m.cur_time = L, t_inf
                     m.events = list(m.all_events)
                     self._solve_measure(m, mi, len(measures), res)
+        self._settle_meters(measures, res)
         # graces: attach to principals; MusicXML beam tags per beam group
         for m in measures:
             self._attach_graces(m)
@@ -2054,13 +2148,23 @@ class Assembler:
         fx = res.key
         for (xa, f, xe) in self.key_changes:
             fx = f
-        tm = res.time
-        tsym = res.time_symbol
-        for (xt, t, sym, xe) in self.time_changes:
-            tm, tsym = t, sym
+        # the meter in force at the system's end (or a courtesy time
+        # signature after its last bar)
+        tm, tsym = res.time, res.time_symbol
+        for m in measures:
+            if m.time:
+                tsym = m.time_symbol
+            if m.cur_time:
+                tm = tuple(m.cur_time)
+        x_end = measures[-1].x1 if measures else -1e9
+        for (xt, t, sym, xe, sure, cands) in self.time_changes:
+            if t is not None and xt >= x_end - 0.5 * self.il:
+                tm, tsym = t, sym
         self.state_out = {"clefs": last_clefs, "fifths": fx, "time": tm, "time_symbol": tsym,
                           "ties": ties_out, "ottava": self.ottava_out,
-                          "ending": getattr(self, "ending_out", None)}
+                          "ending": getattr(self, "ending_out", None),
+                          "meters": getattr(self, "meters_out", []),
+                          "meter_unsure": getattr(self, "meter_unsure_out", False)}
         return res
 
     def clef_score_at(self, s, x):
@@ -2095,6 +2199,147 @@ class Assembler:
                      "bar": float(m.conf)}
                 n.pfeat = f
                 n.pconf = pitch_conf(n.psrc, f)
+
+    def _settle_meters(self, measures, res):
+        """A time signature the net did not read for sure (a font it does not
+        know: Hiromi's "Delusion" changes 7/8, 6/8, 3/8, 4/8, 3/4, 4/4 bar by
+        bar in a jazz hand, its 6 read as a 9, its 7 not seen at all) leaves
+        the meter to the notes. From the first such system on, a bar that does
+        not fit the meter carried in takes the one its notes read best in: the
+        digits' readings, a meter the piece used before, or the length its
+        notes add up to. Changing costs little where a time signature is seen
+        and more where none is (a bar short of the meter stays short)."""
+        unsure = bool(self.state.get("meter_unsure")) or any(m.ts_unsure is not None for m in measures)
+        vocab = [tuple(t) for t in (self.state.get("meters") or [])]
+
+        def learn(t):
+            if t and tuple(t) not in vocab:
+                vocab.append(tuple(t))
+        self.meters_out, self.meter_unsure_out = vocab, unsure
+        if not unsure:
+            for m in measures:
+                learn(m.cur_time)
+            return
+        carry = tuple(self.state["time"]) if self.state.get("time") else None
+        if carry is None and measures and measures[0].cur_time:
+            carry = tuple(measures[0].cur_time)       # read at the piece's start, or inferred
+        for i, m in enumerate(measures):
+            if m.time and m.ts_unsure is None:          # read for sure
+                carry = tuple(m.time)
+                learn(carry)
+                continue
+            seen = m.ts_unsure is not None
+            t_read, cands = m.ts_unsure if seen else (None, [])
+            if carry and tuple(m.cur_time or ()) != carry:
+                self._solve_span(measures, [i], res, carry)
+            # a bar that reads in the meter only by bending its rhythm more
+            # than a short bar would cost may take another meter: unless a
+            # time signature inside the system marks a change, only one it
+            # reads in flawlessly (bar 32 of Delusion: a 7/8 bar whose 7 went
+            # unseen read in 6/8 with a dot dropped and two eighths halved)
+            bent = carry and self._fits(m, seen) and m.cost > rhythm.C_SHORT
+            # a time signature printed inside a system marks a change of meter
+            # (bar 33 of Delusion: a 6/8, its 6 read as a 9, where the bar
+            # also read in the 7/8 before it); one at a system's start may
+            # restate the courtesy one at the end of the system before
+            change = seen and i > 0
+            if carry and self._fits(m, seen) and not bent and not change:
+                if m.time and tuple(m.time) != carry:
+                    m.time, m.time_symbol = None, None     # a reading the bar does not bear out
+                learn(carry)
+                continue
+            pk, pn = (P_SEEN_KNOWN, P_SEEN_NEW) if seen else (P_HIDDEN_KNOWN, P_HIDDEN_NEW)
+            opts = []
+
+            def add(t, pen):
+                if t and F(1, 2) <= F(4 * t[0], t[1]) <= 8 and all(o[0] != tuple(t) for o in opts):
+                    opts.append((tuple(t), pen))
+            stay = m.cost if carry and m.status != "unsolved" else None
+            stay_status = m.status
+            add(carry, P_PRINTED_SAME if change else 0.0)
+            add(t_read, pk)
+            for t in vocab:
+                add(t, pk)
+            for t in cands:
+                add(t, pk if tuple(t) in vocab else pn)
+            # the length the bar's notes add up to
+            self._solve_span(measures, [i], res, None)
+            L = F(m.length) if m.status != "unsolved" and m.length else None
+            if L is not None and F(1, 2) <= L <= 8 and all(F(4 * o[0][0], o[0][1]) != L for o in opts):
+                t = self._meter_of(L, cands, vocab)
+                add(t, pk if t in vocab else pn)
+            best, last = None, None
+            for t, pen in opts:
+                if t == carry and stay is not None:
+                    cost, status = stay, stay_status
+                else:
+                    cost = self._solve_span(measures, [i], res, t)
+                    last, status = t, m.status
+                    if bent and not change and status:
+                        continue
+                if seen and "gap" in status:
+                    # where a time signature stands, a voice skipping time
+                    # says the meter is wrong (bar 86 of Delusion: a 6/8 read
+                    # as 8/8 with a gap)
+                    cost += rhythm.C_GAP
+                if best is None or cost + pen < best[0] - 1e-9:
+                    best = (cost + pen, t)
+            if best is None:
+                if carry:
+                    self._solve_span(measures, [i], res, carry)
+                continue
+            t = best[1]
+            if t != last:
+                self._solve_span(measures, [i], res, t)
+            if t != carry:
+                m.time, m.time_symbol = t, (m.time_symbol if t == t_read else None)
+                res.log.append(f"bar {i + 1}: " + (f"time signature read {t_read[0]}/{t_read[1]}" if t_read
+                               else "time signature unread" if seen else "no time signature seen")
+                               + f"; it reads best in {t[0]}/{t[1]}")
+            elif m.time and tuple(m.time) != t:
+                m.time, m.time_symbol = None, None
+            carry = t
+            learn(t)
+        if measures and measures[0].cur_time:
+            res.time = tuple(measures[0].cur_time)
+
+    def _solve_span(self, measures, span, res, t):
+        """Solve bars `span` in meter t (None: free); their total cost."""
+        cost = 0.0
+        for k in span:
+            m = measures[k]
+            m.nominal = F(4 * t[0], t[1]) if t else None
+            m.cur_time = tuple(t) if t else None
+            m.events = list(m.all_events)
+            self._solve_measure(m, k, len(measures), res)
+            cost += m.cost
+        return cost
+
+    @staticmethod
+    def _fits(m, seen=False):
+        """The bar reads in its meter. A voice skipping time is a misread
+        rest, not another meter, unless a time signature stands there."""
+        bad = ("short bar", "overfull", "gap") if seen else ("short bar", "overfull")
+        return m.status != "unsolved" and not any(w in m.status for w in bad)
+
+    @staticmethod
+    def _meter_of(L, cands, vocab=()):
+        """A plausible time signature for a bar of L quarters: one of the
+        digits' readings if it fits, else in eighths (odd, or the digits or
+        the piece's meters say eighths), else in quarters; None for a length
+        no common meter has."""
+        for a, b in cands:
+            if F(4 * a, b) == L:
+                return (a, b)
+        e = 2 * L
+        if e.denominator != 1 or e < 1:
+            return None
+        e = int(e)
+        if e > 12:
+            return None              # longer bars are read from their digits only
+        if e % 2 or any(b == 8 for _, b in list(cands) + list(vocab)):
+            return (e, 8)
+        return (e // 2, 4)
 
     def _infer_meter(self, measures):
         """(num, den) from the lengths the bars of the system read freely, or

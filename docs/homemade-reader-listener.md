@@ -196,6 +196,45 @@ recording had to correct more looked better there).
   a bar the frame edge cuts where the video never shows the rest (Ballade
   bar 54: its first chord is read, the recording confirms it) stays partial.
 
+## A font the net does not know: Hiromi's Delusion (2026-12-07)
+
+"No One Can Keep Up With This 7/8… (Hiromi Transcription)": a jazz hand
+(handwritten-style clefs, digits, flags) the net never saw, in 5 flats, then
+4 sharps, then 5 flats, and a meter that changes almost bar by bar: 7/8 with
+3/8, 4/8, 6/8 and 8/8 bars, a 4/4 section, a 3/4 section. It came out
+"cacophony at the start, timing errors on almost every note". What went
+wrong, step by step, and the general rule each step got:
+
+| Where | What went wrong | Rule now (test) |
+|---|---|---|
+| Key | The clefs are unread, so the key signature was looked for only right after a clef: no key at all; one missed sharp made 4 sharps read as 1 | Without a printed clef the key run may start further in; one accidental the net missed is bridged (`test_key_signature_read_when_the_clef_is_not`, `..._with_an_accidental_the_net_missed`) |
+| Clef | The jazz F clef's two dots were read as a chord of small heads: grace notes on every system | Nothing before the opening key/time signature is a note (`test_heads_before_the_opening_key_signature_are_a_clefs_parts`) |
+| Prefix | The pipeline drew a Bravura clef/key/time in front of every system for the reader too: the drawn 7/8 fought the printed 3/8 and 4/8 | The prefix is for Audiveris only; the reader carries clefs, key and meter from system to system |
+| Time digits | 6 read as 9, 3 as 8, 7 not seen at all, every digit at low confidence | A time signature read without certainty (or seen and not read) leaves the meter to the notes: each bar takes the meter its notes read in, among the digits' readings, the meters the piece used before and the length its notes add up to; changing costs little where a time signature is seen, more where none is (`test_meter_left_to_the_notes_when_time_digits_go_unread`, `test_time_digit_misread_with_doubt_is_overruled_by_the_notes`) |
+| Meter, bar 32 | A 7/8 bar (its 7 unseen) read in the 6/8 before it by dropping a dot and halving two eighths | A bar that fits the meter only by bending more than a short bar costs takes a meter it reads in flawlessly (`test_a_bar_bent_to_fit_the_meter_takes_one_it_reads_in_flawlessly`) |
+| Meter, bar 33 | A printed 6/8 (its 6 read as 9) where the bar also read in 7/8 | A time signature inside a system marks a change (not at a system's start: that may restate a courtesy one) (`test_a_time_signature_inside_a_system_marks_a_change`) |
+| Meter, bar 86 | A printed 6/8 read as 8/8 with a voice skipping time | Where a time signature stands, a gap says the meter is wrong (`test_a_voice_skipping_time_where_a_time_signature_stands_is_the_wrong_meter`) |
+| Stitch | Every bar was padded to the piece's 7/8: each 3/8 and 4/8 bar got silent eighths, the 4/4 and 3/4 sections were judged against 7/8 | A bar that fills the meter in effect keeps it (`test_bars_that_fill_their_own_printed_meter_keep_it`) |
+| Sheet check | One expected length per system: 35 bars "didn't add up", and a 3/8 + 4/8 pair could be joined into one 7/8 bar | One length per bar; only bars that should have the same length are joined (`test_bars_of_their_own_meter_are_checked_against_it`) |
+
+The reader's meters now match the print on every bar except the 4/4
+section, written 8/8 (a 4 read as an 8; same length, same timing), and bars
+19-20, read as one overfull bar (the barline where the first-ending bracket
+starts was missed). Keys: 5 flats, 4 sharps, 5 flats, all right.
+
+Whole conversion (`train/bench_e2e.py`, song `delusion`): sheet notes
+matched with the recording 59.4% -> 69.0%, onset F1 0.473 -> 0.546; 19 of 89
+bars still don't add up. What is left is the font: flags and dots the net
+misses (eighths read as quarters, dotted notes without their dot), a missed
+barline. Those bars are left to the recording's timing; a good conversion
+needs the net trained on this kind of jazz font. Not pursued, by the user's
+call (2026-12-07): the song was not reconverted.
+
+The other 8 songs, same bench before and after these rules: Gymnopédie,
+Anomalie, Cute, Sunny and Skating identical; Ballade 88 -> 81 bars that don't
+add up (onset F1 0.807 -> 0.810); Hugo 8 -> 5 (matched 97.5 -> 98.2%); Season
+1 -> 0.
+
 ## Measures of "better"
 
 - Synthetic: note F1 and exact-bar rate vs Audiveris, by degradation type.

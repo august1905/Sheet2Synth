@@ -141,6 +141,7 @@ class Measure:
     time_symbol: str | None = None  # common | cut
     nominal: F | None = None     # bar length from the time signature in effect
     cur_time: tuple | None = None  # the time signature in effect (num, den)
+    ts_unsure: tuple | None = None  # (reading or None, readings to try): printed, not read for sure
     all_events: list = field(default_factory=list)  # before the solver dropped any
     left_bar: str | None = None  # bar-style of a printed left barline (heavy-light ...)
     right_bar: str = "regular"

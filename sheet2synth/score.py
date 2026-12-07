@@ -234,6 +234,32 @@ def section_meters(measures, ts_len, w=8):
     return out
 
 
+def bars_with_meters(chunks):
+    """Every bar of the chunks, with its chunk index and the meter in effect
+    (a 2/4 bar keeps 2/4 until the next time signature)."""
+    out = []
+    for ci, ch in enumerate(chunks):
+        cur = ch["data"].get("time")
+        for m in ch["data"]["measures"]:
+            cur = _bar_ts(m) or cur
+            out.append(dict(m, chunk=ci, meter=cur))
+    return out
+
+
+def bar_nominals(measures, ts_len):
+    """The length each bar should fill: its own meter when a staff fills it
+    exactly, else the meter of its section (section_meters). Regression
+    (Hiromi's Delusion: 7/8 with 3/8, 4/8 and 6/8 bars, a 4/4 and a 3/4
+    section, all printed and read; every bar was padded to 7/8, 35 of 89
+    bars "didn't add up" and the start was out of time)."""
+    out = []
+    for m, sec in zip(measures, section_meters(measures, ts_len)):
+        t = m.get("meter")
+        own = 4.0 * t[0] / t[1] if t else None
+        out.append(own if own and any(abs(x - own) < 1e-3 for x in _bar_lens(m)) else sec)
+    return out
+
+
 def merge_split_bars(measures, ts_len):
     """Two short bars of one system that add up to exactly one bar are one bar
     the OMR split at a false barline (George Collier videos: a grey playback
@@ -248,6 +274,7 @@ def merge_split_bars(measures, ts_len):
         p = out[-1] if out else None
         ts_len = m.get("nominal") or ts_len  # the section's meter
         if (p is not None and p["chunk"] == m["chunk"] and p["len"] < ts_len - 1e-3
+                and abs((p.get("nominal") or ts_len) - ts_len) < 1e-3   # (a 3/8 bar, then a 4/8 one: two bars)
                 and m["len"] < ts_len - 1e-3 and abs(p["len"] + m["len"] - ts_len) < 1e-3
                 and not p.get("merged") and not p["rep_end"] and not m["rep_start"]
                 and not own_meter(p) and not own_meter(m)):
@@ -275,14 +302,9 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
     length (Hugo's 3/4 bars in a piece whose "C" Audiveris didn't read).
     Returns (notes, measures_meta, chunk_beats)."""
     ts_len = (4.0 * time_sig[0] / time_sig[1]) if time_sig else None
-    all_meas = []
-    for ci, ch in enumerate(chunks):
-        cur = ch["data"].get("time")
-        for m in ch["data"]["measures"]:
-            cur = _bar_ts(m) or cur  # a 2/4 bar keeps 2/4 until the next signature
-            all_meas.append(dict(m, chunk=ci, meter=cur))
+    all_meas = bars_with_meters(chunks)
     if ts_len:
-        for m, nominal in zip(all_meas, section_meters(all_meas, ts_len)):
+        for m, nominal in zip(all_meas, bar_nominals(all_meas, ts_len)):
             m["nominal"] = nominal
         all_meas = merge_split_bars(all_meas, ts_len)
     if do_repeats:

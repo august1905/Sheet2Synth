@@ -261,6 +261,33 @@ def test_bars_are_not_joined_at_a_repeat_or_when_they_still_dont_add_up():
     assert omrfix.merge_split(root, 3.0, protect=(0,)) == []
 
 
+def test_bars_of_their_own_meter_are_checked_against_it(tmp_path):
+    """Regression (Hiromi's Delusion: a 3/8 bar, then a 4/8 bar, in 7/8): with
+    one length per system both "didn't add up" and could be joined into one
+    7/8 bar. With a length per bar they add up and stay two bars; bars that
+    should have the same length are still joined."""
+    eighths = lambda notes, x0: "".join(_note(s, 5, 1, 1, 1, "eighth", x=x0 + 30 * k) for k, s in enumerate(notes))
+    first = eighths("CDE", 20) + "<backup><duration>3</duration></backup>" + \
+        _note("C", 3, 3, 5, 2, "quarter", x=20, dot=True)
+    second = eighths("FGAB", 20) + "<backup><duration>4</duration></backup>" + _note("F", 2, 4, 5, 2, "half", x=20)
+    mk = lambda: _widths(_score(first, second, divisions=2, beats=3), 110, 140)
+    root = mk()
+    L = [1.5, 2.0]
+    assert omrfix.merge_split(root, L) == [] and L == [1.5, 2.0]
+    st = omrfix.bar_stats(root)
+    assert omrfix.bar_ok(root, 0, st[0], 1.5) and omrfix.bar_ok(root, 1, st[1], 2.0)
+    root = mk()
+    L = [3.5, 3.5]                                      # one 7/8 bar split at a false barline
+    assert omrfix.merge_split(root, L) == [0] and L == [3.5]
+    assert omrfix.merge_split(mk(), 3.5) == [0]         # (one length for the system: joined)
+    mxl = str(tmp_path / "chunk_0001.musicxml")
+    omrfix.save(mk(), mxl)
+    logs = []
+    out = omrfix.improve([("c1.png", mxl)], {"c1.png": [1.5, 2.0]}, str(tmp_path / "omr"),
+                         None, log=logs.append, variants=())
+    assert out == {} and logs == []
+
+
 def test_a_chord_across_the_staves_without_its_rest_gets_a_voice_of_its_own():
     """Regression (Gymnopédie No. 1, bar 6 of system 2: the bass's beat-1 rest
     next to an "f" wasn't read, so the beat-2 chord, drawn from the treble

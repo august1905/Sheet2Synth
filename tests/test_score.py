@@ -130,6 +130,38 @@ def test_sections_in_another_meter():
     assert set(score.section_meters([dict(m, chunk=0) for m in one], 4.0)) == {4.0}
 
 
+def _eighths(L, p, ts=None):
+    """A bar of eighths filling L quarters (a time signature printed in it: ts)."""
+    from music21 import meter
+    m21 = stream.Measure()
+    if ts:
+        m21.insert(0, meter.TimeSignature(ts))
+    ev = [(0.5 * k, 0.5, [p + k], False) for k in range(int(round(2 * L)))]
+    return {"staves": [{"events": ev, "len": L, "m21": m21}, {"events": [(0.0, L, [40], False)], "len": L}],
+            "len": L, "chords": [], "rep_start": False, "rep_end": False, "ending": 0}
+
+
+def test_bars_that_fill_their_own_printed_meter_keep_it():
+    """Regression (Hiromi's Delusion: 7/8 with printed 3/8, 4/8 and 6/8 bars and
+    a 4/4 section): every bar was padded to the piece's 7/8, so the 3/8 and 4/8
+    bars got silent eighths and the start was out of time. A bar that fills
+    the meter in effect keeps its length; a 3/8 bar then a 4/8 bar are two
+    bars, not one 7/8 bar split by a false barline; a 7/8 bar read short is
+    still padded to 7/8."""
+    ms = ([_eighths(3.5, 60), _eighths(3.5, 60), _eighths(1.5, 60, "3/8"), _eighths(2.0, 60, "4/8"),
+           _eighths(3.5, 60, "7/8"), _eighths(3.0, 60), _eighths(3.5, 60), _eighths(3.0, 60, "6/8"),
+           _eighths(3.5, 60, "7/8"), _eighths(3.5, 60)]
+          + [_eighths(4.0, 60, "4/4")] + [_eighths(4.0, 60)] * 3)
+    data = {"measures": ms, "time": (7, 8)}
+    notes, meta, _ = score.stitch([{"data": data, "t": 0.0}], (7, 8))
+    lens = [m["len"] for m in meta]
+    assert lens == [3.5, 3.5, 1.5, 2.0, 3.5, 3.5, 3.5, 3.0, 3.5, 3.5, 4.0, 4.0, 4.0, 4.0]
+    assert [m["start"] for m in meta][:5] == [0.0, 3.5, 7.0, 8.5, 10.5]
+    # the sheet check expects the same lengths
+    bars = score.bars_with_meters([{"data": data}])
+    assert score.bar_nominals(bars, 3.5)[:5] == [3.5, 3.5, 1.5, 2.0, 3.5]
+
+
 def test_inferred_meter_keeps_short_bars():
     """With an inferred meter a 3-beat bar stays 3 beats (Hugo's 3/4 section);
     with a read 4/4 it is padded as before."""
