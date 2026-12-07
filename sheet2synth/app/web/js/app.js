@@ -424,9 +424,9 @@
   const STAGES = [
     { k: 'download', n: 'I', label: 'Download', sub: 'the video and its recording', w: 8, secs: 25 },
     { k: 'frames', n: 'II', label: 'Frames', sub: 'find every system of the score', w: 14, secs: 40 },
-    { k: 'omr', n: 'III', label: 'Read the score', sub: 'Audiveris reads it bar by bar', w: 30, secs: 150 },
-    { k: 'transcribe', n: 'IV', label: 'Listen', sub: 'hear every note of the performance', w: 20, secs: 80 },
-    { k: 'align', n: 'V', label: 'Align', sub: 'take the tempo from the recording', w: 18, secs: 50 },
+    { k: 'omr', n: 'III', label: 'Read the score', sub: 'note by note, bar by bar', w: 15, secs: 45 },
+    { k: 'transcribe', n: 'IV', label: 'Listen', sub: 'hear every note of the performance', w: 32, secs: 80 },
+    { k: 'align', n: 'V', label: 'Align', sub: 'take the tempo from the recording', w: 21, secs: 50 },
     { k: 'write', n: 'VI', label: 'Write', sub: 'MIDI, score, tab and player', w: 10, secs: 15 },
     { k: 'done', n: '', label: 'Fine', sub: 'ready to play', w: 0, secs: 0 }
   ];

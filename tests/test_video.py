@@ -256,3 +256,44 @@ def test_cut_off_staff_that_reappears_whole_or_comes_late_is_not_added(tmp_path)
     _views_video(path, [GRAND(2), [(620, 7)], GRAND(3)])
     segs, _ = video.extract(str(path), 2, 0.5, log=lambda *a: None)
     assert len(segs) == 2 and all(s.visible is None for s in segs)
+
+
+def test_a_system_with_a_wider_staff_gap_keeps_it(tmp_path):
+    """Regression (Hugo's Nocturne: systems with staves 10.5 spaces apart in a
+    song laid out at 6.5): the system is pasted at its own gap, so what lies
+    between its staves (dynamics, hairpins, ledger notes) stays where it is
+    instead of being pasted over the other staff's notes."""
+    import cv2
+    path = tmp_path / "w.mp4"
+    S = 12
+    wide_top2 = 150 + 4 * S + 126                      # 10.5 spaces below the treble staff
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (1280, 720))
+    for v in ([GRAND(2)[0], GRAND(2)[1]], [(150, 4), (wide_top2, 104)]):
+        img = np.full((720, 1280, 3), 255, np.uint8)
+        for top, seed in v:
+            _staff_img(img, top, seed)
+        if v[0][0] == 150:                             # a hairpin 3 spaces under the treble staff
+            y = 150 + 4 * S + 3 * S
+            cv2.line(img, (400, y - 8), (900, y), (0, 0, 0), 2)
+            cv2.line(img, (400, y + 8), (900, y), (0, 0, 0), 2)
+        for _ in range(20):
+            vw.write(img)
+    vw.release()
+    segs, layout = video.extract(str(path), 2, 0.5, log=lambda *a: None)
+    assert len(segs) == 2 and abs(layout.gaps[0] - 80 / 12) < 0.3
+    assert segs[0].layout is None
+    own = segs[1].layout
+    assert own is not None and abs(own.gaps[0] - 10.5) < 0.3
+    img = segs[1].img
+    C = video.CANON_S
+    assert img.shape[0] == own.h > layout.h
+    rows = (img < 160).mean(axis=1)
+    for t in own.tops:                                 # both staves' lines where the tops say
+        assert max(rows[int(t) + k * C - 2: int(t) + k * C + 3].max() for k in range(5)) > 0.8
+    y = int(own.tops[0] + 4 * C + 3 * C)               # the hairpin, 3 spaces under the treble
+    band = (img[:, int(400 / S * C):int(800 / S * C)] < 160)
+    assert band[y - 12:y + 13].any(axis=1).sum() >= 8
+    # 7.5 spaces above the bass staff, as on screen (the song's layout put it 4 spaces over it)
+    assert abs((own.tops[1] - y) / C - 7.5) < 0.3
+    chunks = video.make_chunks(segs, layout)
+    assert chunks[0]["tops"] == list(layout.tops) and chunks[-1]["tops"] == list(own.tops)

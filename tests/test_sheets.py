@@ -313,7 +313,8 @@ def test_rgba_and_16bit_images_load_on_white(tmp_path):
 # ---------------------------------------------------------------- pipeline: pages (OMR stubbed)
 @pytest.fixture
 def fake_omr(tmp_path, monkeypatch):
-    """omr.run stub: every system image 'reads' as two bars of a small piece."""
+    """omr.run / omr.read stub (whichever engine runs): every system image
+    'reads' as two bars of a small piece."""
     xml = write_xml(str(tmp_path / "omr_stub.musicxml"))
     seen = []
 
@@ -326,6 +327,8 @@ def fake_omr(tmp_path, monkeypatch):
             progress(len(images), len(images))
         return {p: [xml] for p in images}
     monkeypatch.setattr(pipeline.omr, "run", run)
+    monkeypatch.setattr(pipeline.omr, "read", run)
+    monkeypatch.setattr(pipeline.omr, "reader_available", lambda: True)
     return seen
 
 
@@ -379,11 +382,72 @@ def test_failed_sheet_run_leaves_no_folder(tmp_path, monkeypatch):
     Image.fromarray(draw_page(2)).save(str(p))
 
     def boom(*a, **k):
-        raise RuntimeError("Audiveris crashed")
+        raise RuntimeError("OMR crashed")
     monkeypatch.setattr(pipeline.omr, "run", boom)
+    monkeypatch.setattr(pipeline.omr, "read", boom)
     out = tmp_path / "out é"
-    assert _exit([str(p), "-o", str(out)]) == "error: Audiveris crashed"
+    assert _exit([str(p), "-o", str(out)]) == "error: OMR crashed"
     assert not out.exists()
+
+
+def _reader_stubs(tmp_path, monkeypatch, fail=(), audiveris=True):
+    """omr.read / omr.run stubs: what each was asked to read, in order."""
+    xml = write_xml(str(tmp_path / "omr_stub.musicxml"))
+    calls = []
+
+    def read(images, out_dir, log=print, progress=None, check=None, state=None):
+        assert isinstance(state, dict) and len(images) == 1   # one system at a time, state carried
+        state["seen"] = state.get("seen", 0) + 1
+        calls.append(("reader", os.path.basename(images[0]), state["seen"]))
+        return {p: [] if os.path.basename(p) in fail else [xml] for p in images}
+
+    def run(images, out_dir, log=print, check=None, progress=None, **k):
+        calls.extend(("audiveris", os.path.basename(p), None) for p in images)
+        return {p: [xml] for p in images}
+    monkeypatch.setattr(pipeline.omr, "read", read)
+    monkeypatch.setattr(pipeline.omr, "run", run)
+    monkeypatch.setattr(pipeline.omr, "find_audiveris", lambda: "Audiveris.exe" if audiveris else None)
+    monkeypatch.setattr(pipeline.omr, "reader_available", lambda: True)
+    return calls
+
+
+def test_engine_reader_reads_every_system_in_order_with_its_state(tmp_path, monkeypatch):
+    from PIL import Image
+    calls = _reader_stubs(tmp_path, monkeypatch)
+    p = tmp_path / "p.png"
+    Image.fromarray(draw_page(3)).save(str(p))
+    song = pipeline.run(args_for([str(p), "-o", str(tmp_path / "out"), "--engine", "reader", "--no-guitar"]),
+                        log=lambda s: None)
+    assert calls == [("reader", f"chunk_000{i}.png", i) for i in (1, 2, 3)]
+    assert song["measures"] == 6
+
+
+def test_engine_both_has_audiveris_read_the_systems_the_reader_could_not(tmp_path, monkeypatch):
+    from PIL import Image
+    calls = _reader_stubs(tmp_path, monkeypatch, fail={"chunk_0002.png"})
+    p = tmp_path / "p.png"
+    Image.fromarray(draw_page(3)).save(str(p))
+    song = pipeline.run(args_for([str(p), "-o", str(tmp_path / "out"), "--engine", "both", "--no-guitar"]),
+                        log=lambda s: None)
+    assert [c[:2] for c in calls] == [("reader", "chunk_0001.png"), ("reader", "chunk_0002.png"),
+                                      ("audiveris", "chunk_0002.png"), ("reader", "chunk_0003.png")]
+    assert song["measures"] == 6
+    # engine reader: nothing is read again; the system is reported failed
+    calls = _reader_stubs(tmp_path, monkeypatch, fail={"chunk_0002.png"})
+    song = pipeline.run(args_for([str(p), "-o", str(tmp_path / "out2"), "--engine", "reader", "--no-guitar"]),
+                        log=lambda s: None)
+    assert [c[0] for c in calls] == ["reader"] * 3 and song["measures"] == 4
+
+
+def test_engine_reader_leaves_a_whole_page_to_audiveris(tmp_path, monkeypatch):
+    calls = _reader_stubs(tmp_path, monkeypatch)
+    blank = np.full((1100, 850), 255, np.uint8)     # no staves found: the whole page is one chunk
+    from PIL import Image
+    p = tmp_path / "p.png"
+    Image.fromarray(blank).save(str(p))
+    pipeline.run(args_for([str(p), "-o", str(tmp_path / "out"), "--engine", "reader", "--no-guitar"]),
+                 log=lambda s: None)
+    assert calls == [("audiveris", "chunk_0001.png", None)]
 
 
 # ---------------------------------------------------------------- MusicXML

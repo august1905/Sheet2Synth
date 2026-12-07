@@ -320,3 +320,69 @@ def test_a_note_tied_into_the_next_bar_does_not_lengthen_its_bar():
     assert [m["len"] for m in data["measures"]] == [3.0, 3.0]
     # the tied note still sounds as one: 1 + 2 beats
     assert (2.0, 3.0, [65], False) in data["measures"][0]["staves"][0]["events"]
+
+
+# ---------------------------------------------------------------- the homemade reader's readings
+def _reader_report(path, spans, interline=20.0):
+    import json
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"schema": 1, "interline": interline,
+                   "measures": [{"index": i, "x0": a, "x1": b} for i, (a, b) in enumerate(spans)]}, f)
+
+
+def test_a_reader_reading_has_its_bar_spans_from_its_report(tmp_path):
+    mxl = str(tmp_path / "chunk_0001.musicxml")
+    omrfix.save(_score(GYMNO), mxl)
+    _reader_report(str(tmp_path / "chunk_0001.reader.json"), [(50.0, 400.0)], 16.0)
+    b = omrfix.book_of(mxl)
+    assert b["interline"] == 16.0 and omrfix.bar_spans(b) == [(0, 50.0, 400.0)]
+    assert b["systems"][0]["small"] == []
+    assert omrfix.book_of(str(tmp_path / "other.musicxml")) is None   # no report, no .omr
+
+
+GOOD_BAR = _note("C", 5, 2, 1, 1, "half", x=40) + _note("D", 5, 2, 1, 1, "half", x=120)
+# a half note read as a dotted half: 5 beats in a 4/4 bar
+LONG_BAR = _note("B", 4, 3, 1, 1, "half", x=90, dot=True) + _note("E", 5, 2, 1, 1, "half", x=150)
+RIGHT_BAR = _note("B", 4, 2, 1, 1, "half", x=90) + _note("E", 5, 2, 1, 1, "half", x=150)
+
+
+def test_engine_reader_sheet_check_does_not_read_again(tmp_path):
+    mxl = str(tmp_path / "chunk_0001.musicxml")
+    omrfix.save(_score(GOOD_BAR, LONG_BAR, beats=4), mxl)
+    _reader_report(str(tmp_path / "chunk_0001.reader.json"), [(50.0, 400.0), (400.0, 800.0)])
+
+    def run_omr(*a, **k):
+        raise AssertionError("engine reader: nothing is read again")
+    logs = []
+    out = omrfix.improve([("c1.png", mxl)], {"c1.png": 4.0}, str(tmp_path / "omr"), run_omr,
+                         log=logs.append, variants=())
+    assert out == {}
+    assert logs == ["sheet check: 1 bar(s) in 1 system(s) don't add up; left to the recording's timing"]
+
+
+def test_engine_both_takes_a_bar_that_doesnt_add_up_from_audiveris(tmp_path):
+    """The reader's reading comes first; Audiveris reads the system again and
+    the bar that doesn't add up is taken from its reading, by bar position."""
+    import os
+    mxl = str(tmp_path / "chunk_0001.musicxml")
+    omrfix.save(_score(GOOD_BAR, LONG_BAR, beats=4), mxl)
+    _reader_report(str(tmp_path / "chunk_0001.reader.json"), [(50.0, 400.0), (400.0, 800.0)])
+    sheet = """<sheet><scale><interline main="30"/></scale><page><system>
+      <stack left="78" right="601.5"/><stack left="601.5" right="1198.5"/>
+      <part id="1"><staff id="1"/><staff id="2"/></part></system></page></sheet>"""
+    calls = []
+
+    def run_omr(images, out, scale, switches, done=None):
+        calls.append((list(images), scale, switches))
+        os.makedirs(out, exist_ok=True)
+        p = os.path.join(out, "chunk_0001.mxl")
+        omrfix.save(_score(GOOD_BAR, RIGHT_BAR, beats=4), p)
+        with zipfile.ZipFile(os.path.join(out, "chunk_0001.omr"), "w") as z:
+            z.writestr("sheet#1/sheet#1.xml", sheet)
+        return {images[0]: [p]}
+    out = omrfix.improve([("c1.png", mxl)], {"c1.png": 4.0}, str(tmp_path / "omr"), run_omr,
+                         log=lambda *a: None, variants=(("up", 1.5, ()),))
+    assert calls == [(["c1.png"], 1.5, ())]
+    root = omrfix.load(out["c1.png"])
+    assert [s["len"] for s in omrfix.bar_stats(root)] == [4, 4]
+    assert "bar 2 (5 beats, not 4): taken from the up reading" in (tmp_path / "omr" / "fixes.txt").read_text()

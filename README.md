@@ -18,10 +18,12 @@ the piece's tempo. Heard notes end up a median of 4–19 ms from where they were
 the test songs. `--timing performance` instead puts each heard note exactly where it was
 played (the old behaviour).
 
-What's played also corrects the sheet *reading* (Audiveris slips), never adds to it:
+What's played also corrects the sheet *reading* (misreads), never adds to it:
 
 - a single note heard 1–2 semitones or an octave from where it was read takes the
-  played pitch; a run of notes heard an octave off is a missed 8va;
+  played pitch, unless the reader is sure of that pitch (`pconf` ≥ 0.95: then the heard
+  note is another instrument, an overtone or the room, and is listed as refused); a run
+  of notes heard an octave off is a missed 8va;
 - a chord read in the wrong place inside its bar moves, as a whole, to the written
   position where it is played (a chord heard where the sheet puts it keeps all its notes);
 - an unheard note that continues the same pitch exactly where it ends is a tie the
@@ -40,8 +42,12 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 ```
 
-Install Audiveris (free OMR) from https://github.com/Audiveris/audiveris/releases.
-It is found in the usual install locations, on PATH, or via the `AUDIVERIS` env var.
+The sheet is read by the built-in reader (`sheet2synth/reader/`, its model ships in
+`reader/models/reader.pt`; CPU, about a second per system). Audiveris (free OMR,
+https://github.com/Audiveris/audiveris/releases) is optional: `--engine audiveris` reads
+with it instead, `--engine both` has it re-read the systems whose bars don't add up (also
+`$S2S_OMR_ENGINE`). It is found in the usual install locations, on PATH, or via the
+`AUDIVERIS` env var.
 No system ffmpeg is needed (audio is decoded with PyAV). The piano transcription
 checkpoint (~165 MB) downloads on first use to `~/piano_transcription_inference_data/`.
 
@@ -72,7 +78,7 @@ The library index lives at `%APPDATA%\Sheet2Synth\library.json`; song folders un
 folder to the Recycle Bin. Front-end errors and failed conversions (with the full
 traceback) are printed in the terminal and appended to `%APPDATA%\Sheet2Synth\app.log`;
 a cancelled or failed conversion removes the half-made song folder, and closing the app
-mid-conversion stops Audiveris too.
+mid-conversion stops Audiveris too (when it is reading).
 
 Song menu in the Library: **Re-align to audio** redoes only the timing (seconds, from the
 cached transcription); **Re-convert from video…** runs the whole pipeline again from the
@@ -123,7 +129,8 @@ dropped, unlike a screen recording; the GPU's H.264 encoder is used when there i
 - `guitar_tab.txt`, `guitar_chords.txt`, `guitar.musicxml`, `guitar_melody.mid`
 - `song.json` – library metadata incl. alignment stats
 - `videos/` – exported falling-notes videos (from the app)
-- `work/` – audio, transcription, chunk images, Audiveris output, `align_report.json`,
+- `work/` – audio, transcription, chunk images, the sheet reading (`omr/`: MusicXML and
+  `.reader.json` per system), `align_report.json`,
   `score_notes.json`, `info.json` (`failed_systems` > 0 means some images were not read)
 
 ## Pipeline
@@ -134,7 +141,9 @@ dropped, unlike a screen recording; the GPU's H.264 encoder is used when there i
 | `sheets.py` | PDF / image pages (render, light, deskew, curl, systems), MusicXML and MIDI import |
 | `video.py` | sample frames, dewarp, find staves, remove cursors, normalize to 20 px staff spacing, page/scroll stitching, split at barlines |
 | `prefix.py` | detect a leading clef; draw clef/key/time (Bravura font) where cropped |
-| `omr.py` | run Audiveris in batches (cancellable) |
+| `omr.py` | engine choice; the built-in reader, or Audiveris in batches (cancellable) |
+| `reader/` | the built-in sheet reader: staff geometry, ReaderNet (symbols + line masks), assembly, per-bar rhythm solver, MusicXML + `.reader.json` (per-note `pconf`) |
+| `omrfix.py` | the sheet check: bars that don't add up (voices, split bars, re-reads) |
 | `score.py` | read MusicXML per chunk, stitch bars, OMR fix-ups, quantized MIDI + MusicXML writers |
 | `audio.py` | decode audio (PyAV), piano transcription with pedal (ByteDance model), cache |
 | `align.py` | score-to-audio alignment (DTW + note matching + pitch fixes), tempo map, expressive MIDI writer, metrics |

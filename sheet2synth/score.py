@@ -121,6 +121,7 @@ def read_chunk(paths, n_staves):
                 continue
             measures.append({
                 "staves": row,
+                "index": i,          # the bar's place in the MusicXML (empty bars are left out)
                 "len": max(r["len"] for r in row if r),
                 "rep_start": any(r and r["rep_start"] for r in row),
                 "rep_end": any(r and r["rep_end"] for r in row),
@@ -331,9 +332,12 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
                 if grace or d <= 0:
                     g = min(0.125, 0.375 / n_gr[g_off])
                     s, d = max(0.0, s - (n_gr[g_off] - k_gr[j]) * g), g
+                conf = m.get("pconf") or {}
                 for p in ps:
-                    notes.append({"start": s, "dur": max(0.05, d), "pitch": p,
-                                  "hand": hand, "measure": mi})
+                    n = {"start": s, "dur": max(0.05, d), "pitch": p, "hand": hand, "measure": mi}
+                    if (round(g_off, 3), p) in conf:   # how sure the sheet reader is of its pitch
+                        n["pconf"] = conf[(round(g_off, 3), p)]
+                    notes.append(n)
         meta.append({"start": pos, "len": L, "chords": m["chords"],
                      "chunk": m["chunk"], "nominal": ts_len})
         chunk_beats[m["chunk"]] += L

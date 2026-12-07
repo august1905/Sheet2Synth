@@ -12,8 +12,13 @@ fix what doesn't add up at the source, before any timing:
   didn't add up is taken from the reading where it does, without losing notes;
 * the grace notes Audiveris recognises (small chords) but leaves out of its
   MusicXML are put back as grace notes, before the note they lead into.
+
+The first reading may also be the homemade reader's (<stem>.musicxml with
+<stem>.reader.json beside it: its bars' x spans); the re-reads are then
+Audiveris's (engine "both"), or there are none (engine "reader").
 """
 import copy
+import json
 import os
 import threading
 import zipfile
@@ -642,6 +647,28 @@ def omr_book(path, scale=1.0):
     return {"interline": interline, "systems": systems}
 
 
+def reader_book(path):
+    """The book of a homemade-reader reading (its <stem>.reader.json): one
+    system, each bar's x span in the image's pixels; no small chords (the
+    reader writes grace notes into its MusicXML itself)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            j = json.load(f)
+        bars = [{"left": float(m["x0"]), "right": float(m["x1"]), "slots": []} for m in j["measures"]]
+    except Exception:   # noqa: BLE001
+        return None
+    return {"interline": float(j.get("interline") or 20.0), "systems": [{"bars": bars, "small": []}]}
+
+
+def book_of(mxl, scale=1.0):
+    """The book (bar spans, small chords) of a reading: the reader's
+    .reader.json, else Audiveris's .omr project beside the MusicXML."""
+    stem = os.path.splitext(mxl)[0]
+    if os.path.exists(stem + ".reader.json"):
+        return reader_book(stem + ".reader.json")
+    return omr_book(stem + ".omr", scale)
+
+
 def bar_spans(book):
     """[(system index, left, right)] for the MusicXML measures, in order."""
     if not book:
@@ -880,12 +907,15 @@ def expected_lengths(root, L):
     return [L] * len(bar_stats(root))
 
 
-def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, progress=None):
+def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, progress=None,
+            variants=VARIANTS):
     """items: [(image path, mxl path)] of the systems; lengths: the bar length
     (quarters) each system should have; run_omr(images, out_dir, scale,
     switches, done) -> {image: [mxl]} runs Audiveris, calling done(n, total)
     as it goes. Returns {image: fixed path} for the systems that changed, and
-    writes omr/fixes.txt. progress(fraction, detail) during the re-reads."""
+    writes omr/fixes.txt. progress(fraction, detail) during the re-reads.
+    variants: the re-reads [(name, scale, switches)] (() = none: only the
+    voice fix and the false-barline merge)."""
     out, report, todo, roots, prot, voiced, joins = {}, [], [], {}, {}, set(), {}
 
     def bad_bars(root, img):
@@ -919,7 +949,13 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
         elif img in voiced:
             out[img] = root
     n_bad = sum(len(bad_bars(roots[img], img)) for img in todo)
-    if todo:
+    if todo and not variants:
+        log(f"sheet check: {n_bad} bar(s) in {len(todo)} system(s) don't add up; "
+            "left to the recording's timing")
+        for img in todo:
+            if img in voiced:
+                out[img] = roots[img]
+    elif todo:
         log(f"sheet check: {n_bad} bar(s) in {len(todo)} system(s) look misread; reading them again")
         alt, threads, done, lock = {}, [], {}, threading.Lock()
         detail = f"checking the sheet: reading {len(todo)} system(s) again"
@@ -928,7 +964,7 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
             def f(n, total):
                 with lock:
                     done[name] = n
-                    frac = sum(done.values()) / (len(VARIANTS) * len(todo))
+                    frac = sum(done.values()) / (len(variants) * len(todo))
                 if progress:
                     progress(frac, detail)
             return f
@@ -942,7 +978,7 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
         if progress:
             progress(0.0, detail)
 
-        for name, scale, switches in VARIANTS:
+        for name, scale, switches in variants:
             t = threading.Thread(target=go, args=(name, scale, switches), daemon=True)
             t.start()
             threads.append(t)
@@ -953,15 +989,15 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
         for img in todo:
             mxl = dict(items)[img]
             L = lengths[img]
-            rd = [{"name": "first", "root": roots[img], "book": omr_book(os.path.splitext(mxl)[0] + ".omr"),
+            rd = [{"name": "first", "root": roots[img], "book": book_of(mxl),
                    "small": False, "joins": joins[img]}]
-            for name, scale, switches in VARIANTS:
+            for name, scale, switches in variants:
                 paths = (alt.get(name) or {}).get(img) or []
                 r = load(paths[0]) if len(paths) == 1 else None
                 if r is None:
                     continue
                 rd.append({"name": name, "root": r, "small": bool(switches), "joins": tidy(r, L, img)[1],
-                           "book": omr_book(os.path.splitext(paths[0])[0] + ".omr", scale)})
+                           "book": book_of(paths[0], scale)})
             for r in rd:
                 r["spans"] = _join_spans(bar_spans(r["book"]), r["joins"])
                 if r["spans"] is not None and len(r["spans"]) != len(bar_stats(r["root"])):

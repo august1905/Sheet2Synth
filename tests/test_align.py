@@ -734,3 +734,22 @@ def test_a_closing_vamp_matched_to_its_first_bars_does_not_cram_the_bars_before(
     keep = align._drop_sparse_rushes(pb, pt, pw, kb, kt)
     assert keep is not None
     assert not keep[pb > 200.0].any() and keep[pb < 199.0].all()
+
+
+def test_a_note_the_reader_is_sure_of_keeps_its_pitch(case):
+    """The same slip, but the homemade reader read that note's pitch with high
+    confidence: the note heard a semitone away (another instrument, an
+    overtone) does not change it; an unsure reading still takes the played
+    pitch."""
+    for conf, fixed in ((0.97, 0), (0.6, 1)):
+        sheet = [dict(n) for n in case["notes"]]
+        sheet[case["slip"]]["pconf"] = conf
+        res = align.align(sheet, case["meta"], case["tr"], case["anchors"], log=lambda *a: None,
+                          timing="performance")
+        assert res["stats"]["misreads_fixed"] == fixed
+        assert res["stats"]["misreads_refused"] == 1 - fixed
+        assert [x["pconf"] for x in res["report"]["misreads_refused"]] == [conf] * (1 - fixed)
+        slip = case["notes"][case["slip"]]
+        x = next(x for x in res["notes"] if abs(x["beat"] - slip["start"]) < 1e-6
+                 and x["pitch"] in (slip["pitch"], slip["pitch"] + 1) and x["hand"] == slip["hand"])
+        assert x["pitch"] == slip["pitch"] + fixed

@@ -138,3 +138,42 @@ def test_inferred_meter_keeps_short_bars():
     assert meta[6]["len"] == 3.0
     _, meta, _ = score.stitch([{"data": {"measures": ms}, "t": 0.0}], (4, 4))
     assert meta[6]["len"] == 4.0
+
+
+def test_the_readers_confidence_reaches_the_notes(tmp_path):
+    """pipeline.attach_confidence: each note the homemade reader read gets its
+    pitch confidence ("pconf", not the detection "conf") from
+    <stem>.reader.json (bar, onset, pitch), and stitch passes it on to the
+    notes the alignment sees."""
+    import json
+    from sheet2synth import pipeline
+    xml = tmp_path / "chunk_0001.musicxml"
+    xml.write_text(TWO_BARS, encoding="utf-8")
+    (tmp_path / "chunk_0001.reader.json").write_text(json.dumps({"measures": [
+        {"x0": 0, "x1": 1, "notes": [{"midi": 60, "staff": 1, "onset": "0", "dur": "2", "conf": 0.5, "pconf": 0.97},
+                                     {"midi": 64, "staff": 1, "onset": "2", "dur": "2", "conf": 0.99, "pconf": 0.55}]},
+        {"x0": 1, "x1": 2, "notes": [{"midi": 67, "staff": 1, "onset": "0", "dur": "4", "conf": 0.3, "pconf": 0.91},
+                                     {"midi": 65, "staff": 1, "onset": "1/2", "dur": "0", "grace": True,
+                                      "conf": 0.2, "pconf": 0.4}]}]}), encoding="utf-8")
+    c = {"path": "img.png", "data": score.read_chunk([str(xml)], 1), "t": 0.0}
+    assert pipeline.attach_confidence([c], {"img.png": [str(xml)]}) == 3
+    notes, meta, _ = score.stitch([c], (4, 4))
+    # (the grace note F4 is played, without a confidence: graces keep theirs out)
+    assert [(n["pitch"], n.get("pconf")) for n in notes] == [(60, 0.97), (64, 0.55), (65, None), (67, 0.91)]
+    # an Audiveris reading (no report) has none
+    c = {"path": "img.png", "data": score.read_chunk([str(xml)], 1), "t": 0.0}
+    assert pipeline.attach_confidence([c], {"img.png": [str(tmp_path / "x.mxl")]}) == 0
+
+
+TWO_BARS = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key>
+<time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>half</type></note>
+</measure>
+<measure number="2">
+<note><grace/><pitch><step>F</step><octave>4</octave></pitch><voice>1</voice><type>eighth</type></note>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
+</measure></part></score-partwise>"""

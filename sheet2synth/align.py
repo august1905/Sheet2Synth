@@ -21,6 +21,12 @@ import mido
 
 TPB = 960
 DMAX = 1.5      # longest MIDI beat (s): keeps tick rounding < 0.8 ms
+# a sheet note whose pitch the homemade reader is this sure of ("pconf") keeps
+# it: a heard note a semitone or an octave away is another instrument, an
+# overtone or the room, not a misread (notes without "pconf" may be changed).
+# On the degraded bench (13k notes) 99.1% of the notes at >= 0.95 have the
+# right pitch; the 18% below hold 64% of the pitch errors.
+PITCH_SURE = 0.95
 NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 
 
@@ -475,9 +481,16 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
                 if int(l) not in used:
                     cost = abs(on[l] - t) + (0.01 * abs(d) if abs(d) < 12 else 0.03)
                     cands.append((cost, k, int(l), d))
-    fix, rep_fix = {}, []
+    fix, rep_fix, kept, rep_kept = {}, [], set(), []
     for cost, k, l, d in sorted(cands):
         if k in m or l in used:
+            continue
+        if (notes[k].get("pconf") or 0.0) >= PITCH_SURE:   # the reader is sure of the sheet note
+            if k not in kept:
+                kept.add(k)
+                rep_kept.append({**_where(meta, sb[k]), "sheet": note_name(int(sp[k])),
+                                 "heard": note_name(int(sp[k] + d)), "hand": hands[k],
+                                 "pconf": notes[k]["pconf"], "time": round(float(on[l]), 3)})
             continue
         m[k], fix[k] = l, d
         used.add(l)
@@ -653,7 +666,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
              "matched": len(m),
              "matched_pct": round(100.0 * len(m) / len(notes), 1),
              "octave_shifts": len(octs), "octave_shifted_notes": len(shift),
-             "misreads_fixed": len(fix), "moved_in_bar": len(in_bar),
+             "misreads_fixed": len(fix), "misreads_refused": len(kept), "moved_in_bar": len(in_bar),
              "ties_merged": len(tied),
              "split_chord_pct": round(100.0 * spread / max(1, n_chord), 1),
              "score_only": len(notes) - len(m), "score_only_by_chord": how["chord"],
@@ -668,6 +681,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
     return {"notes": out, "pedal": pedal, "warp": warp, "offset": offset, "t_cut": t_cut,
             "stats": stats, "meta": meta_out, "beat_map": beat_map,
             "report": {"score_only": rep_s, "octave_shifts": octs, "misreads_fixed": rep_fix,
+                       "misreads_refused": rep_kept,
                        "ties_merged": rep_tie,
                        "large_shifts": rep_shift,
                        "audio_only": rep_a}}

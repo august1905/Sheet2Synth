@@ -492,6 +492,8 @@ class Api:
             argv.append("--no-guitar")
         if opts.get("align") is False and ok("--no-align"):
             argv.append("--no-align")
+        if str(opts.get("engine") or "").strip() and ok("--engine"):
+            argv += ["--engine", str(opts["engine"]).strip()]
         return argv
 
     def start_convert(self, opts: dict):

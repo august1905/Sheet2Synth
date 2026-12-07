@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import time
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -281,7 +282,8 @@ def run(args, log=print, progress=None, cancel=None):
     # 1. which chunks already start with a clef?
     for i, ch in enumerate(chunks):
         vis = ch.get("visible") or [True] * len(layout.tops)   # a staff cut off by the frame edge
-        scores = [prefix.detect_clef(ch["img"], top, S)[1] for top, v in zip(layout.tops, vis) if v]
+        tops = ch.get("tops") or layout.tops                   # (a system at its own staff gap)
+        scores = [prefix.detect_clef(ch["img"], top, S)[1] for top, v in zip(tops, vis) if v]
         ch["has_clef"] = min(scores) >= CLEF_TH
         ch["path"] = os.path.join(cdir, f"chunk_{i + 1:04d}.png")
         video.imwrite(ch["path"], ch["img"])
@@ -310,19 +312,105 @@ def run(args, log=print, progress=None, cancel=None):
 
 
 def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
-    """OMR the chunk images (pass 1: those with their own clef; pass 2: the
-    others with clef/key/time drawn in front) and stitch their bars."""
-    S = video.CANON_S
+    """OMR the chunk images (the engine --engine picks; a chunk without its
+    own clef is read with clef/key/time drawn in front) and stitch their bars."""
     fifths = prefix.parse_key(args.key) if args.key else None
     time_sig = parse_time_sig(args.time)
     clefs = (args.clefs.split(",") if args.clefs else ["treble", "bass"] + ["bass"] * 8)[:args.staves]
 
-    # 2. OMR pass 1: chunks that carry their own clef/key
     odir = os.path.join(work, "omr")
+    prog("omr", 0.0)
+    engine = omr.resolve_engine(getattr(args, "engine", None), log)
+    if engine in ("reader", "both"):
+        read, fifths, time_sig = _reader_pass(chunks, layout, args, odir, fifths, time_sig, clefs,
+                                              log, prog, check, engine)
+    else:
+        read, fifths, time_sig = _audiveris_passes(chunks, layout, args, odir, fifths, time_sig,
+                                                   clefs, log, prog, check)
+    return _check_and_stitch(chunks, read, args, odir, cdir, fifths, time_sig, clefs, engine,
+                             log, prog, check)
+
+
+def _clef_word(c):
+    """A clef of the reader's state, (sign, line, octave), as prefix names it."""
+    return "bass" if c and str(c[0]).upper() == "F" else "treble"
+
+
+_CLEF_STATE = {"treble": ("G", 2, 0), "bass": ("F", 4, 0)}
+
+
+def _reader_pass(chunks, layout, args, odir, fifths, time_sig, clefs, log, prog, check,
+                 engine="reader"):
+    """The homemade reader on every chunk in order, carrying clefs, key,
+    time, ties and ottava lines from one system to the next. A chunk without
+    its own clef gets the clef + key + time in effect drawn in front (as for
+    Audiveris), so both engines read the same image. Engine "both" (or
+    Audiveris installed and a whole page to read): Audiveris reads the
+    whole pages (the reader reads one system at a time) and the systems the
+    reader could not read."""
+    S = video.CANON_S
+    has_aud = omr.find_audiveris() is not None
+    st = {}
+    if fifths is not None:
+        st["fifths"] = fifths
+    if time_sig:
+        st["time"] = list(time_sig)
+    last = [list(_CLEF_STATE.get(c, ("G", 2, 0))) for c in clefs]   # per staff of the system
+    read, n_staves = {}, len(clefs)
+    for i, c in enumerate(chunks):
+        check()
+        vis = c.get("visible") or [True] * n_staves
+        if len(vis) != n_staves:
+            vis = [True] * n_staves
+        st["clefs"] = [last[k] for k in range(n_staves) if vis[k]]
+        if not all(vis):   # staff-indexed carries don't map onto a cut system
+            st.pop("ties", None)
+            st.pop("ottava", None)
+        if not c["has_clef"] and layout is not None:
+            cl = [_clef_word(x) for x in st["clefs"]]
+            tops = c.get("tops") or layout.tops
+            pre = prefix.build_prefix(c["img"].shape[0], [x for x, v in zip(tops, vis) if v], S, cl,
+                                      st.get("fifths") or 0,
+                                      tuple(st["time"]) if st.get("time") else None)
+            c["path"] = c["path"].replace(".png", "_p.png")
+            video.imwrite(c["path"], np.hstack([pre, c["img"]]))
+            c["clefs"] = cl
+        page_to_aud = bool(c.get("whole_page")) and has_aud
+        res = {} if page_to_aud else omr.read([c["path"]], odir, log, check=check, state=st)
+        if page_to_aud or (engine == "both" and not res.get(c["path"])):
+            if not page_to_aud:
+                log(f"reader: {os.path.basename(c['path'])} not read; Audiveris reads it")
+            res = omr.run([c["path"]], odir, log, check=check)
+        read.update(res)
+        new = iter(st.get("clefs") or [])
+        for k in range(n_staves):
+            if vis[k]:
+                got = next(new, None)
+                if got and not args.clefs:   # --clefs: the clefs drawn in stay the given ones
+                    last[k] = list(got)
+        if not all(vis):
+            st.pop("ties", None)
+            st.pop("ottava", None)
+        c["data"] = _read(c, res, args.staves)
+        if c["data"]:
+            if fifths is None and c["data"]["fifths"] is not None:
+                fifths = c["data"]["fifths"]
+            if time_sig is None and c["data"]["time"]:
+                time_sig = c["data"]["time"]
+        prog("omr", 0.9 * (i + 1) / max(1, len(chunks)))
+    if fifths is None:
+        log("key unknown: assuming C major (use --key, e.g. --key Eb)")
+        fifths = 0
+    return read, fifths, time_sig
+
+
+def _audiveris_passes(chunks, layout, args, odir, fifths, time_sig, clefs, log, prog, check):
+    """Audiveris: pass 1 reads the chunks that carry their own clef/key,
+    pass 2 the others with clef + key + time drawn in front."""
+    S = video.CANON_S
     first = [c for c in chunks if c["has_clef"]]
     rest = [c for c in chunks if not c["has_clef"]]
     n_all = max(1, len(chunks))
-    prog("omr", 0.0)
     res = omr.run([c["path"] for c in first], odir, log, check=check,
                   progress=lambda d, n: prog("omr", 0.9 * d / n_all)) if first else {}
     read = dict(res)
@@ -346,7 +434,8 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
                 last_clefs = [lc[k] or last_clefs[k] for k in range(args.staves)]
             if not c["has_clef"]:
                 vis = c.get("visible") or [True] * len(layout.tops)
-                pre = prefix.build_prefix(layout.h, [x for x, v in zip(layout.tops, vis) if v], S,
+                tops = c.get("tops") or layout.tops
+                pre = prefix.build_prefix(c["img"].shape[0], [x for x, v in zip(tops, vis) if v], S,
                                           [x for x, v in zip(last_clefs, vis) if v], fifths, time_sig)
                 img = np.hstack([pre, c["img"]])
                 c["path"] = c["path"].replace(".png", "_p.png")
@@ -357,7 +446,12 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
         read.update(res)
         for c in rest:
             c["data"] = _read(c, res, args.staves)
+    return read, fifths, time_sig
 
+
+def _check_and_stitch(chunks, read, args, odir, cdir, fifths, time_sig, clefs, engine, log, prog,
+                      check):
+    """Drop failed and recaptured systems, run the sheet check, stitch."""
     good = [c for c in chunks if c.get("data")]
     bad = len(chunks) - len(good)
     if bad:
@@ -375,16 +469,20 @@ def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
                 "(use --time to set it)")
     if time_sig:
         check_bars(good, read, time_sig, odir, args.staves, log, check,
-                   lambda f, detail: prog("omr", 0.9 + 0.1 * f, detail))
+                   lambda f, detail: prog("omr", 0.9 + 0.1 * f, detail), engine=engine)
+    if engine != "audiveris":
+        attach_confidence(good, read)
     notes, meta, beats = score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
     bpm_read = next((c["data"]["bpm"] for c in good if c["data"].get("bpm")), None)
     return {"good": good, "bad": bad, "notes": notes, "meta": meta, "beats": beats,
             "fifths": fifths, "time_sig": time_sig, "clefs": clefs, "bpm_read": bpm_read}
 
 
-def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, progress=None):
+def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, progress=None,
+               engine="audiveris"):
     """Every bar the OMR read is checked against the meter of its section;
-    systems with bars that don't add up are fixed (omrfix) and read again.
+    systems with bars that don't add up are fixed (omrfix) and read again
+    (by Audiveris, with other settings; engine "reader": not read again).
     progress(fraction, detail) while they are read again."""
     ts_len = 4.0 * time_sig[0] / time_sig[1]
     all_meas = [dict(m, chunk=ci) for ci, c in enumerate(good) for m in c["data"]["measures"]]
@@ -410,12 +508,53 @@ def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, prog
         return omr.run(images, out, log=lambda *a: None, check=check, scale=scale, switches=switches,
                        batch=10, progress=done)
 
-    fixed = omrfix.improve(items, lengths, odir, run_omr, log, check, protect, progress)
+    fixed = omrfix.improve(items, lengths, odir, run_omr, log, check, protect, progress,
+                           variants=() if engine == "reader" else omrfix.VARIANTS)
     for c in good:
         if c["path"] in fixed:
             data = _read(c, {c["path"]: [fixed[c["path"]]]}, n_staves)
             if data:
                 c["data"] = data
+                c["omr_fixed"] = True
+
+
+def attach_confidence(good, read):
+    """Each note the homemade reader read gets its pitch confidence ("pconf"
+    in the .reader.json beside its MusicXML), for the alignment: the
+    recording may change the pitch only of a note the reader is unsure of. A system the
+    sheet check changed keeps it only where its bars are still the reader's
+    (same count) and the note is the one the reader read (same onset and
+    pitch). Returns the number of notes with a pitch confidence."""
+    n = 0
+    for c in good:
+        paths = read.get(c["path"]) or []
+        rep = os.path.splitext(paths[0])[0] + ".reader.json" if len(paths) == 1 else None
+        if not rep or not os.path.exists(rep):
+            continue
+        try:
+            with open(rep, encoding="utf-8") as f:
+                rm = json.load(f)["measures"]
+        except (OSError, ValueError, KeyError):
+            continue
+        ms = c["data"]["measures"]
+        if c.get("omr_fixed") and len(ms) != len(rm):
+            continue
+        for m in ms:
+            i = m.get("index", -1)
+            if not 0 <= i < len(rm):
+                continue
+            conf = {}
+            for x in rm[i].get("notes") or []:
+                if x.get("grace") or x.get("pconf") is None:
+                    continue
+                try:
+                    k = (round(float(Fraction(x["onset"])), 3), int(x["midi"]))
+                except (ValueError, KeyError, ZeroDivisionError):
+                    continue
+                conf[k] = max(conf.get(k, 0.0), float(x["pconf"]))
+            m["pconf"] = conf
+            n += len(conf)
+    return n
 
 
 def _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, anchors,
@@ -495,7 +634,8 @@ def _run_pages(args, kind, files, out, work, cdir, apath, extra, log, prog, chec
         crops = pg.crops()
         geo = (f"interline {pg.interline:.1f} px, scaled x{pg.scale:.2f}" if pg.interline
                else "no staff size found") + (f", skew {pg.angle:+.2f} deg" if pg.angle else "")
-        if not crops:   # Audiveris looks for the systems itself
+        whole = not crops
+        if whole:   # Audiveris looks for the systems itself
             crops = [pg.img]
             log(f"{src.label}: " + (f"{len(pg.staves)} staves but no {args.staves}-staff systems"
                                     if pg.staves else "no staves found")
@@ -507,7 +647,8 @@ def _run_pages(args, kind, files, out, work, cdir, apath, extra, log, prog, chec
         for crop in crops:
             path = os.path.join(cdir, f"chunk_{len(chunks) + 1:04d}.png")
             video.imwrite(path, crop)
-            chunks.append({"img": None, "t": 0.0, "page": pi + 1, "has_clef": True, "path": path})
+            chunks.append({"img": None, "t": 0.0, "page": pi + 1, "has_clef": True, "path": path,
+                           "whole_page": whole})
         prog("frames", (pi + 1) / max(1, n_pages))
     if not chunks:
         raise ValueError("the sheet files have no pages")
@@ -914,6 +1055,10 @@ def build_parser():
     ap.add_argument("--no-align", action="store_true",
                     help="don't align to the audio: synthesia.mid = grid timing (old behaviour)")
     ap.add_argument("--audio", action="store_true", help=argparse.SUPPRESS)  # now always on
+    ap.add_argument("--engine", choices=omr.ENGINES, default=None,
+                    help="sheet reader: audiveris, reader (built in) or both (the reader, with "
+                         "Audiveris reading again the bars that don't add up); default: "
+                         "$S2S_OMR_ENGINE, else " + omr.DEFAULT_ENGINE)
     ap.add_argument("--timing", choices=("sheet", "performance"), default="sheet",
                     help="sheet (default): every note at its written rhythm, on the recording's tempo; "
                          "performance: each heard note when it was played")

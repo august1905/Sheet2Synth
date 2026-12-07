@@ -284,6 +284,30 @@ class Layout:
         self.h = int(round(y + MARGIN_BOT * S))
 
 
+GAP_TOL = 0.75   # staff spaces: a system whose staff gap differs more keeps its own
+
+
+def system_layout(system, layout, own_layouts):
+    """The layout a captured system is pasted into: the song's (from the first
+    frame) when its inner staff gaps are within GAP_TOL of it, else one with
+    its own gaps (reused for every system within GAP_TOL of it, so captures of
+    one system share one geometry). Pasting at the song's gap cuts the bands
+    at the system's midpoint and moves them together or apart: Hugo's
+    Nocturne (gaps up to 10.5 spaces in a 6.5 layout) had its dynamics and
+    hairpins pasted over the bass staff's notes."""
+    S = float(np.mean([st["S"] for st in system]))
+    own = [min(max((system[k + 1]["top"] - system[k]["bot"]) / S, 2.5), 16.0)
+           for k in range(len(system) - 1)]
+    if all(abs(a - b) <= GAP_TOL for a, b in zip(own, layout.gaps)):
+        return layout
+    for lay in own_layouts:
+        if all(abs(a - b) <= GAP_TOL for a, b in zip(own, lay.gaps)):
+            return lay
+    lay = Layout(layout.n, own)
+    own_layouts.append(lay)
+    return lay
+
+
 def _paper_span(norm, system, S):
     """Horizontal run of paper-coloured columns around the staves."""
     y0 = int(max(0, system[0]["top"] - 2 * S))
@@ -392,7 +416,7 @@ def similarity(a, b, max_shift=16):
 
 def _similarity(a, b):
     w = min(a.shape[1], b.shape[1])
-    if w < 10 or abs(a.shape[1] - b.shape[1]) > 0.15 * max(a.shape[1], b.shape[1]):
+    if w < 10 or abs(a.shape[1] - b.shape[1]) > 0.15 * max(a.shape[1], b.shape[1])             or a.shape[0] != b.shape[0]:   # systems pasted at other staff gaps
         return 0.0
     A, B = _ink_nl(a[:, :w]), _ink_nl(b[:, :w])
     k = np.ones((5, 5), np.uint8)
@@ -459,11 +483,14 @@ def scroll_offset(a, b, min_frac=0.25):
 
 
 # ---------------------------------------------------------------- barlines
-def barline_columns(img, layout):
+def barline_columns(img, tops):
+    """Columns where a barline crosses every staff (tops: the staff tops, or
+    a Layout)."""
+    tops = getattr(tops, "tops", tops)
     ink = _ink(img)
     S = CANON_S
     ok = np.ones(img.shape[1], bool)
-    for t in layout.tops:
+    for t in tops:
         seg = ink[int(t) + 1: int(t + 4 * S)]
         ok &= seg.mean(0) > 0.92
     cols = []
@@ -501,12 +528,13 @@ def iter_frames(path, step, start=0.0, end=None):
 
 
 class Segment:
-    def __init__(self, img, t, page, visible=None):
+    def __init__(self, img, t, page, visible=None, layout=None):
         self.img = img
         self.col_time = np.full(img.shape[1], t, np.float32)
         self.page = page
         self.last_view = img
         self.visible = visible  # [True, False]: only the top staff was on screen
+        self.layout = layout    # its staff geometry (None: the song's layout)
 
     def extend(self, new_cols, t, view):
         self.img = np.hstack([self.img, new_cols])
@@ -540,6 +568,7 @@ def extract(path, staves_per_system=2, step=0.5, start=0.0, end=None,
     segments, page = [], 0
     n_frames = skipped = 0
     partials, part_prev = [], None   # grand staff cut by the frame edge (see _edge_staff)
+    own_layouts = []                 # systems pasted at their own staff gaps (system_layout)
     for t, fr in iter_frames(path, step, start, end):
         n_frames += 1
         if check:
@@ -577,12 +606,14 @@ def extract(path, staves_per_system=2, step=0.5, start=0.0, end=None,
                 g = np.median([(sy[k + 1]["top"] - sy[k]["bot"]) / sy[k]["S"] for sy in systems])
                 gaps.append(float(min(max(g, 4.0), 13.0)))
             layout = Layout(staves_per_system, gaps)
-        imgs = []
+        imgs, src = [], []
         for j, sy in enumerate(systems):
-            img = canonicalize(dark, norm, sy, systems[j - 1] if j else None,
-                               systems[j + 1] if j + 1 < len(systems) else None, layout)
+            lay = system_layout(sy, layout, own_layouts)
+            nb = (systems[j - 1] if j else None, systems[j + 1] if j + 1 < len(systems) else None)
+            img = canonicalize(dark, norm, sy, nb[0], nb[1], lay)
             if img is not None:
                 imgs.append(img)
+                src.append((sy, nb, lay))
             else:
                 skipped += 1
         if not imgs:
@@ -606,10 +637,16 @@ def extract(path, staves_per_system=2, step=0.5, start=0.0, end=None,
             continue
         new_page = True
         skip = overlap(committed, imgs) if committed is not None and not shifted else 0
-        for img in imgs[skip:]:  # (the first `skip` continue the previous view)
+        for img, (sy, nb, lay) in zip(imgs[skip:], src[skip:]):  # (the first `skip` continue the previous view)
             if segments:
                 last = segments[-1]
-                dx = scroll_offset(last.last_view, img)
+                seg_lay = last.layout or layout
+                if lay is not seg_lay:
+                    # a scrolled strip keeps the geometry it started with
+                    again = canonicalize(dark, norm, sy, nb[0], nb[1], seg_lay)
+                    if again is not None and scroll_offset(last.last_view, again) is not None:
+                        img, lay = again, seg_lay
+                dx = scroll_offset(last.last_view, img) if img.shape[0] == last.img.shape[0] else None
                 if dx is not None:
                     ov = last.last_view.shape[1] - dx
                     if img.shape[1] > ov:
@@ -620,7 +657,7 @@ def extract(path, staves_per_system=2, step=0.5, start=0.0, end=None,
             if new_page:
                 page += 1
                 new_page = False
-            segments.append(Segment(img, t0, page))
+            segments.append(Segment(img, t0, page, layout=None if lay is layout else lay))
         committed = imgs
     if partials and layout is not None:
         segments = _partial_segments(partials, layout, segments) + segments
@@ -690,7 +727,7 @@ def make_chunks(segments, layout, max_w_spaces=160, min_w_spaces=30):
         if img.shape[1] <= max_w:
             cuts = [0, img.shape[1]]
         else:
-            bars = [b for _, b in barline_columns(img, layout)]
+            bars = [b for _, b in barline_columns(img, seg.layout or layout)]
             cuts, last = [0], 0
             for i, b in enumerate(bars):
                 nxt = bars[i + 1] if i + 1 < len(bars) else img.shape[1]
@@ -705,5 +742,6 @@ def make_chunks(segments, layout, max_w_spaces=160, min_w_spaces=30):
             if b - a < 4 * CANON_S:
                 continue
             chunks.append({"img": img[:, a:b], "t": float(seg.col_time[a]),
-                           "page": seg.page, "segment": si, "visible": seg.visible})
+                           "page": seg.page, "segment": si, "visible": seg.visible,
+                           "tops": list((seg.layout or layout).tops)})
     return chunks

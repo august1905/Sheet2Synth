@@ -1,10 +1,27 @@
-"""Run Audiveris (free, open-source OMR) in batch mode."""
+"""Read sheet-music images into MusicXML: Audiveris (free, open-source OMR,
+run in batch mode) or the homemade reader (sheet2synth.reader).
+
+Engines (run(engine=...), the --engine option, or $S2S_OMR_ENGINE):
+- "audiveris": Audiveris reads every system; the sheet check reads systems
+  with bars that don't add up again with other Audiveris settings.
+- "reader": the homemade reader reads every system (seconds, no Java).
+- "both": the reader reads every system; the sheet check has Audiveris read
+  the systems with bars that don't add up, and takes those bars from it
+  where its reading adds up.
+An engine that can't run here (no Audiveris installed, no reader model)
+falls back to the other."""
 import glob
 import os
 import shutil
 import subprocess
 import sys
 import time
+
+ENGINES = ("audiveris", "reader", "both")
+# the reader: on the 8 test songs (Dec 2026) 116 bars that don't add up vs
+# Audiveris's 314, 88.0% of sheet notes heard as written vs 79.3%, 8x faster;
+# "both" was no better than the reader alone and 5x slower
+DEFAULT_ENGINE = "reader"
 
 CANDIDATES = [
     r"C:\Program Files\Audiveris\Audiveris.exe",
@@ -33,6 +50,49 @@ def find_audiveris():
         if hits:
             return hits[0]
     return None
+
+
+def reader_available():
+    """Is the homemade reader's model here?"""
+    try:
+        from . import reader
+        return reader.available()
+    except Exception:   # noqa: BLE001 - a broken install falls back to Audiveris
+        return False
+
+
+def resolve_engine(engine=None, log=print):
+    """The engine to use: the one asked for (else $S2S_OMR_ENGINE, else
+    DEFAULT_ENGINE) if it can run here, else the other one."""
+    e = (engine or os.environ.get("S2S_OMR_ENGINE") or DEFAULT_ENGINE).strip().lower()
+    if e not in ENGINES:
+        raise ValueError(f"unknown OMR engine {e!r} (choose from {', '.join(ENGINES)})")
+    has_aud = find_audiveris() is not None
+    if e in ("reader", "both") and not reader_available():
+        if has_aud:
+            log("the reader's model is missing: reading the sheet with Audiveris")
+            return "audiveris"
+    elif e == "audiveris" and not has_aud and reader_available():
+        log("Audiveris not found: reading the sheet with the built-in reader")
+        return "reader"
+    elif e == "both" and not has_aud:
+        log("Audiveris not found: the sheet check uses the reader only")
+        return "reader"
+    return e
+
+
+def read(images, out_dir, log=print, progress=None, check=None, state=None):
+    """The homemade reader on each image, in order; returns {image: [musicxml]}
+    ([] = failed) like run(). state (a dict, updated in place) carries
+    clefs, key, time, ties and ottava lines from one image to the next.
+    progress(done, total) after each image."""
+    from . import reader
+    n = len(images)
+
+    def prog(frac, detail=""):
+        if progress:
+            progress(int(round(frac * n)), n)
+    return reader.read_images(images, out_dir, log=log, check=check, progress=prog, state=state)
 
 
 def _kill(proc):
