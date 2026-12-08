@@ -936,10 +936,24 @@
       R: '#7dd3fc', L: '#c4b5fd', note: 'glass', radius: 6, glow: 1.1, beam: 0.3,
       hit: ['#38bdf8', '#c4b5fd'], keys: 'ivory', fx: 'stars', stars: 150, line: '#9cc9ff',
       lanes: 0.03, bars: 0.06, vignette: 0.4, text: '#eaf4ff', muted: '#93a9c9' },
-    { id: 'sunset', name: 'Sunset', bg: ['#12051a', '#2a0b2c', '#521536'], haze: ['#ff7a59', 0.2],
-      R: '#ffb347', L: '#ff5e8a', note: 'gradient', radius: 6, glow: 1.1, beam: 0.34,
-      hit: ['#ffb347', '#ff5e8a'], keys: 'ivory', fx: 'embers', line: '#ffd0b0', lanes: 0.035,
-      bars: 0.07, vignette: 0.35, text: '#fff1e8', muted: '#d9a8a0' },
+    // Sunset and Cyberpunk use the "lux" renderer (see _buildLux): shaded, softly
+    // glowing notes, fine sparks and mist, a lit keyboard
+    { id: 'sunset', name: 'Sunset', bg: ['#050207', '#0f0511', '#2a0b1d'], haze: ['#ff5a36', 0.2],
+      R: '#f8aa4e', L: '#f2608c', note: 'lux', radius: 5, glow: 0.85, beam: 0.16,
+      hit: ['#ffb45e', '#ff6b93'], keys: 'ivory', fx: 'lux', line: '#ffd0b0', lanes: 0.045,
+      bars: 0.06, vignette: 0.55, text: '#fff1e8', muted: '#d9a8a0',
+      lux: { keyR: '#ffa64a', keyL: '#ff5c8d', glowR: '#ff9a3d', glowL: '#ff4d86', spark: '#fff2de',
+             smoke: ['#ff6038', '#c42a6a', 0.16], pools: 0.07, stars: 120, felt: '#2b0b17', bed: '#070305',
+             ivory: ['#5e5148', '#d8cdbf', '#f0e8dc', '#e0d5c6', '#f7f0e6', '#c3b5a3', '#8c7f70'],
+             ebony: ['#0a0608', '#18101a', '#2e2329', '#1c1418', '#0b0709'], label: '#7d6f62' } },
+    { id: 'cyberpunk', name: 'Cyberpunk', bg: ['#010205', '#03060d', '#0a1424'], haze: ['#2f6dff', 0.2],
+      R: '#d3dff5', L: '#7891c4', note: 'lux', radius: 5, glow: 0.85, beam: 0.16,
+      hit: ['#d2e3ff', '#7f9fda'], keys: 'ivory', fx: 'lux', line: '#a8c4ff', lanes: 0.045,
+      bars: 0.06, vignette: 0.55, text: '#eef3ff', muted: '#9aa8c0',
+      lux: { keyR: '#a9c8ff', keyL: '#4f74c0', glowR: '#86b4ff', glowL: '#3d6bdc', spark: '#eef5ff',
+             smoke: ['#2c63ff', '#6a86b8', 0.15], pools: 0.07, stars: 120, felt: '#0a1220', bed: '#020306',
+             ivory: ['#4a515c', '#cdd4de', '#e8edf4', '#d5dce6', '#f3f6fb', '#aab4c2', '#757f8f'],
+             ebony: ['#05070b', '#111621', '#262e3d', '#151a25', '#06080c'], label: '#6c7686' } },
     { id: 'mono', name: 'Mono', bg: ['#080808', '#0c0c0c', '#151515'], haze: ['#ffffff', 0.05],
       R: '#f4f4f5', L: '#8d8d96', note: 'flat', radius: 2, glow: 0.45, beam: 0.16,
       hit: ['#ffffff', '#ffffff'], keys: 'dark', fx: 'none', line: '#ffffff', lanes: 0.03,
@@ -1000,6 +1014,138 @@
     dark: { bed: '#000000', white: ['#1c1d24', '#262833', '#22242e', '#17181e'], black: ['#050507', '#0d0d12', '#18181f'], sep: 'rgba(255,255,255,0.10)', shine: 0.08, label: '#8a8ea6' },
     paper: { bed: '#b9ab92', white: ['#efe8da', '#fffdf8', '#fbf6ec', '#e2d8c5'], black: ['#2a241d', '#3a3229', '#4a4034'], sep: null, shine: 0.12, label: '#8a7a64' }
   };
+
+  // ------------------------------------------------------------------------ lux sprites
+  // Everything is drawn once at device resolution (sizes below are device pixels)
+  // into one atlas. Notes are 3-slice sprites: a top cap, a middle row stretched to
+  // the note's length and a bottom cap, so a note of any length keeps crisp, shaded
+  // ends. A sprite: {c: canvas, cap: rows per cap, m: clear margin, ov: overlap of
+  // the middle slice into the caps (opaque bodies; 0 for additive glows)}.
+  var RGB_W = [255, 255, 255], RGB_K = [0, 0, 0];
+
+  function luxBody(c, wD, rD, on, pr) {
+    var m = 2, st = 3, cap = m + Math.ceil(rD) + st, cw = Math.ceil(wD) + 2 * m, ch = 2 * cap + 4, sh = ch - 2 * m;
+    var cv = makeCanvas(cw, ch), x = cv.getContext('2d');
+    // a soft cylinder across the note: shaded edges, a lit core a little left of centre
+    var gr = x.createLinearGradient(m, 0, m + wD, 0);
+    gr.addColorStop(0, rgba(mix(c, RGB_K, on ? 0.12 : 0.36), 1));
+    gr.addColorStop(0.14, rgba(mix(c, RGB_W, on ? 0.2 : 0), 1));
+    gr.addColorStop(0.4, rgba(mix(c, RGB_W, on ? 0.44 : 0.13), 1));
+    gr.addColorStop(0.62, rgba(mix(c, RGB_W, on ? 0.3 : 0.06), 1));
+    gr.addColorStop(0.86, rgba(mix(c, RGB_K, on ? 0 : 0.12), 1));
+    gr.addColorStop(1, rgba(mix(c, RGB_K, on ? 0.2 : 0.4), 1));
+    x.beginPath(); rr(x, m, m, wD, sh, rD); x.fillStyle = gr; x.fill();
+    // light on the leading (bottom) edge, a faint sheen on the top one
+    x.save(); x.clip();
+    var e = rD + st, lb = x.createLinearGradient(0, ch - m - e, 0, ch - m);
+    lb.addColorStop(0, 'rgba(255,255,255,0)'); lb.addColorStop(1, 'rgba(255,255,255,' + (on ? 0.34 : 0.15) + ')');
+    x.fillStyle = lb; x.fillRect(0, ch - m - e, cw, e);
+    var tb = x.createLinearGradient(0, m, 0, m + e);
+    tb.addColorStop(0, 'rgba(255,255,255,' + (on ? 0.2 : 0.09) + ')'); tb.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = tb; x.fillRect(0, m, cw, e);
+    x.restore();
+    // a fine inner bevel and a crisp, slightly darker silhouette
+    var lw = Math.max(1, pr * 0.7), ins = 0.5 + lw;
+    x.lineWidth = lw; x.strokeStyle = 'rgba(255,255,255,' + (on ? 0.3 : 0.14) + ')';
+    x.beginPath(); rr(x, m + ins, m + ins, wD - 2 * ins, sh - 2 * ins, Math.max(0, rD - ins)); x.stroke();
+    x.lineWidth = 1; x.strokeStyle = rgba(mix(c, RGB_K, 0.62), on ? 0.3 : 0.5);
+    x.beginPath(); rr(x, m + 0.5, m + 0.5, wD - 1, sh - 1, Math.max(0, rD - 0.5)); x.stroke();
+    return { c: cv, cap: cap, m: m, ov: 2 };
+  }
+
+  // the halo around a note (drawn additively, under the bodies); the straight part
+  // of each cap is longer than the blur, so the middle row is a long note's profile
+  function luxGlow(c, wD, rD, gm) {
+    var st = Math.ceil(gm * 1.25), cap = gm + Math.ceil(rD) + st, cw = Math.ceil(wD) + 2 * gm, ch = 2 * cap + 4;
+    var cv = makeCanvas(cw, ch), x = cv.getContext('2d');
+    x.shadowColor = rgba(c, 1); x.shadowBlur = gm * 0.75;
+    x.fillStyle = rgba(c, 1);
+    x.beginPath(); rr(x, gm, gm, wD, ch - 2 * gm, rD); x.fill();
+    return { c: cv, cap: cap, m: gm, ov: 0 };
+  }
+
+  // round light: stops [position, mix towards white, alpha]
+  function luxRadial(c, size, stops) {
+    var cv = makeCanvas(size, size), x = cv.getContext('2d'), h = size / 2;
+    var gr = x.createRadialGradient(h, h, 0, h, h, h);
+    for (var i = 0; i < stops.length; i++) gr.addColorStop(stops[i][0], rgba(mix(c, RGB_W, stops[i][1]), stops[i][2]));
+    x.fillStyle = gr; x.fillRect(0, 0, size, size);
+    return { c: cv, cap: 0, m: 0, ov: 0 };
+  }
+
+  // a soft shaft of light rising from a pressed key
+  function luxBeam(c) {
+    var w = 48, h = 192, cv = makeCanvas(w, h), x = cv.getContext('2d'), cc = mix(c, RGB_W, 0.2);
+    var hg = x.createLinearGradient(0, 0, w, 0);
+    [[0, 0], [0.18, 0.04], [0.34, 0.28], [0.5, 1], [0.66, 0.28], [0.82, 0.04], [1, 0]].forEach(function (s) { hg.addColorStop(s[0], rgba(cc, s[1])); });
+    x.fillStyle = hg; x.fillRect(0, 0, w, h);
+    x.globalCompositeOperation = 'destination-in';
+    var vg = x.createLinearGradient(0, 0, 0, h);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(0.45, 'rgba(0,0,0,0.12)'); vg.addColorStop(0.82, 'rgba(0,0,0,0.5)'); vg.addColorStop(1, 'rgba(0,0,0,1)');
+    x.fillStyle = vg; x.fillRect(0, 0, w, h);
+    return { c: cv, cap: 0, m: 0, ov: 0 };
+  }
+
+  // sprites stacked into one canvas with clear gutters: {img, name: {sx, sy, sw, sh, cap, m, ov}}
+  function packAtlas(items) {
+    var names = Object.keys(items), w = 1, h = 2, i, s;
+    for (i = 0; i < names.length; i++) { s = items[names[i]]; w = Math.max(w, s.c.width); h += s.c.height + 4; }
+    var A = makeCanvas(w + 4, h), x = A.getContext('2d'), y = 2, out = {};
+    for (i = 0; i < names.length; i++) {
+      s = items[names[i]];
+      x.drawImage(s.c, 2, y);
+      out[names[i]] = { sx: 2, sy: y, sw: s.c.width, sh: s.c.height, cap: s.cap, m: s.m, ov: s.ov };
+      y += s.c.height + 4;
+    }
+    out.img = A;
+    if (A.transferToImageBitmap) { try { out.img = A.transferToImageBitmap(); } catch (e) { /* keep the canvas */ } }
+    return out;
+  }
+
+  // smoky haze for the background: smooth value noise, thicker towards the keys
+  function luxSmoke(w, h, seed, ca, cb, amt) {
+    var r = mulberry32(seed), cv = makeCanvas(w, h), x = cv.getContext('2d'), img = x.createImageData ? x.createImageData(w, h) : null;
+    if (!img || !img.data) return cv;
+    function lattice(gw, gh, k) { var a = new Float32Array((gw + 2) * (gh + 2)); for (var i = 0; i < a.length; i++) a[i] = r(); return { a: a, gw: gw + 2, fx: gw / w, fy: gh / h, k: k }; }
+    function sm(t) { return t * t * (3 - 2 * t); }
+    function val(L, px, py) {
+      var fx = px * L.fx, fy = py * L.fy, ix = Math.floor(fx), iy = Math.floor(fy), tx = sm(fx - ix), ty = sm(fy - iy), a = L.a, gw = L.gw;
+      var top = a[iy * gw + ix] + (a[iy * gw + ix + 1] - a[iy * gw + ix]) * tx;
+      var bot = a[(iy + 1) * gw + ix] + (a[(iy + 1) * gw + ix + 1] - a[(iy + 1) * gw + ix]) * tx;
+      return top + (bot - top) * ty;
+    }
+    var oct = [lattice(5, 3, 0.5), lattice(11, 6, 0.3), lattice(23, 13, 0.2)], hue = lattice(3, 2, 1), d = img.data;
+    for (var py = 0; py < h; py++) {
+      var fall = 0.12 + 0.88 * Math.pow(py / h, 1.6);
+      for (var px = 0; px < w; px++) {
+        var n = 0;
+        for (var o = 0; o < 3; o++) n += val(oct[o], px, py) * oct[o].k;
+        var v = clamp((n - 0.4) / 0.42, 0, 1); v = v * v * (3 - 2 * v);
+        var c = mix(ca, cb, sm(val(hue, px, py))), i = (py * w + px) * 4;
+        d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = Math.round(255 * clamp(v * fall * amt, 0, 1));
+      }
+    }
+    x.putImageData(img, 0, 0);
+    return cv;
+  }
+
+  // a tile of 0..2 grey levels, added over the background so its dark gradients never band
+  function ditherTile(seed) {
+    var n = 64, cv = makeCanvas(n, n), x = cv.getContext('2d'), img = x.createImageData ? x.createImageData(n, n) : null, r = mulberry32(seed);
+    if (!img || !img.data) return null;
+    for (var i = 0; i < img.data.length; i += 4) { var v = Math.floor(r() * 3); img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+    x.putImageData(img, 0, 0);
+    return cv;
+  }
+
+  // rectangle with square top corners and rounded bottom ones (a white key)
+  function rrBottom(g, x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    g.moveTo(x, y); g.lineTo(x + w, y);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.closePath();
+  }
 
   // ------------------------------------------------------------------------ Renderer
   // Draws the falling-notes view for song time t. No DOM, clock or audio: the live
@@ -1078,6 +1224,8 @@
                h1: parseColor(T.hit[0]), h2: parseColor(T.hit[1]), haze: parseColor(T.haze[0]),
                line: parseColor(T.line || '#ffffff'), text: parseColor(T.text), muted: parseColor(T.muted) };
     var C = this.C, K = this.K = KEYS[T.keys] || KEYS.ivory;
+    this.font = '"Segoe UI Variable Display","Segoe UI",Inter,system-ui,sans-serif';
+    if (T.lux) { this._buildLux(); return; }
 
     // background layer (device pixels)
     var bg = this.bgLayer = makeCanvas(W * pr, H * pr), b = bg.getContext('2d');
@@ -1173,6 +1321,7 @@
 
   Renderer.prototype.draw = function (t, dt, info) {
     if (this.dirty || !this.bgLayer) this._build();
+    if (this.T.lux) return this._drawLux(t, dt, info);
     var g = this.g, T = this.T, C = this.C, S = this.S, W = this.W, H = this.H, P = this.P, hitY = this.hitY;
     var song = this.song, o = this.o, i, n, p;
     var spawn = o.particles && T.fx !== 'none' && !o.reduced && (!info || info.spawn !== false) && dt > 0 && dt < 0.25;
@@ -1440,6 +1589,468 @@
       g.fillText(o.watermark, W - 18 * S, 16 * S);
       g.restore();
     }
+  };
+
+  // ======================================================================== lux renderer
+  // Sunset and Cyberpunk. Per frame: the cached background, light from the pressed
+  // keys, note halos (additive) then note bodies (3-slice atlas sprites), light
+  // shafts, the keyboard (two cached layers + only the pressed keys), light spilling
+  // onto the keys, then sparks, motes and mist. Everything static is rendered once
+  // at device resolution, so 4K exports are as crisp as the screen.
+  Renderer.prototype._buildLux = function () {
+    var T = this.T, L = T.lux, C = this.C, W = this.W, H = this.H, pr = this.pr, S = this.S, hitY = this.hitY, kbH = this.kbH;
+    var ww = this.whiteW, bw = ww * 0.62, G = this.g, p;
+    var old = this.X && this.X.atlas && this.X.atlas.img;
+    if (old && typeof old.close === 'function') old.close();   // free the previous size's ImageBitmap now
+    var X = this.X = {};
+    X.key = { R: parseColor(L.keyR, C.R), L: parseColor(L.keyL, C.L) };
+    X.glow = { R: parseColor(L.glowR, C.R), L: parseColor(L.glowL, C.L) };
+    X.spark = parseColor(L.spark, [255, 255, 255]);
+    X.sparkCore = rgba(X.spark, 1);
+    X.trail = { R: rgba(mix(X.glow.R, RGB_W, 0.35), 1), L: rgba(mix(X.glow.L, RGB_W, 0.35), 1) };
+    X.label = L.label;
+    X.gFall = 0.36 * T.glow; X.gOn = 0.78 * T.glow;
+    this.stars = [];
+
+    // ---------------------------------------------------------- background
+    var bg = this.bgLayer = makeCanvas(W * pr, H * pr), b = bg.getContext('2d'), r0 = mulberry32(5150);
+    b.setTransform(pr, 0, 0, pr, 0, 0);
+    var lg = b.createLinearGradient(0, 0, 0, hitY);
+    lg.addColorStop(0, T.bg[0]); lg.addColorStop(0.55, T.bg[1]); lg.addColorStop(1, T.bg[2]);
+    b.fillStyle = lg; b.fillRect(0, 0, W, H);
+    b.globalCompositeOperation = 'lighter';
+    // a low, wide glow on the horizon just above the keys
+    b.save(); b.translate(W / 2, hitY); b.scale(1, 0.36);
+    var R0 = W * 0.68, hz = b.createRadialGradient(0, 0, 0, 0, 0, R0);
+    hz.addColorStop(0, rgba(C.haze, T.haze[1])); hz.addColorStop(0.3, rgba(C.haze, T.haze[1] * 0.5));
+    hz.addColorStop(0.62, rgba(C.haze, T.haze[1] * 0.14)); hz.addColorStop(1, rgba(C.haze, 0));
+    b.fillStyle = hz; b.fillRect(-R0, -R0, 2 * R0, R0);
+    b.restore();
+    // two faint pools in the hands' colours
+    [[0.18, 0.92, X.glow.L], [0.82, 0.88, X.glow.R]].forEach(function (pl) {
+      var cx = pl[0] * W, cy = pl[1] * hitY, rad = Math.max(W, H) * 0.42;
+      var pg = b.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      pg.addColorStop(0, rgba(pl[2], L.pools)); pg.addColorStop(0.5, rgba(pl[2], L.pools * 0.3)); pg.addColorStop(1, rgba(pl[2], 0));
+      b.fillStyle = pg; b.fillRect(0, 0, W, hitY);
+    });
+    // smoke
+    var smoke = luxSmoke(192, 108, 4242, parseColor(L.smoke[0]), parseColor(L.smoke[1]), L.smoke[2]);
+    b.imageSmoothingEnabled = true; b.imageSmoothingQuality = 'high';
+    b.drawImage(smoke, 0, 0, W, hitY);
+    // a few faint, crisp stars high in the sky
+    var ns = Math.round((L.stars || 0) * (W * H) / (1600 * 900));
+    for (var i = 0; i < ns; i++) {
+      var sy = Math.pow(r0(), 1.7) * hitY * 0.8, sx = r0() * W, sa = (0.06 + 0.5 * r0() * r0()) * (1 - sy / hitY);
+      var sz = Math.max(1 / pr, (0.45 + r0() * r0() * 1.1) * S);
+      b.fillStyle = rgba(X.spark, sa.toFixed(3)); b.fillRect(sx, sy, sz, sz);
+    }
+    b.globalCompositeOperation = 'source-over';
+    // lanes at every C and F, fading out towards the top
+    if (T.lanes) {
+      var ln = b.createLinearGradient(0, 0, 0, hitY), lw = Math.max(1, Math.round(0.8 * S * pr)) / pr;
+      ln.addColorStop(0, rgba(C.line, 0)); ln.addColorStop(1, rgba(C.line, T.lanes));
+      b.fillStyle = ln;
+      for (p = this.lo; p <= this.hi; p++) if (p % 12 === 0 || p % 12 === 5) b.fillRect(Math.round(this.kx[p] * pr) / pr, 0, lw, hitY);
+    }
+    var vg = b.createRadialGradient(W / 2, hitY * 0.62, Math.min(W, H) * 0.25, W / 2, hitY * 0.62, Math.max(W, H) * 0.82);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,' + T.vignette + ')');
+    b.fillStyle = vg; b.fillRect(0, 0, W, hitY);
+    var dt0 = ditherTile(777);
+    if (dt0) {
+      b.setTransform(1, 0, 0, 1, 0, 0);
+      b.globalCompositeOperation = 'lighter';
+      b.fillStyle = b.createPattern(dt0, 'repeat');
+      b.fillRect(0, 0, Math.round(W * pr), Math.round(hitY * pr));
+      b.globalCompositeOperation = 'source-over';
+    }
+
+    // ---------------------------------------------------------- sprites
+    var items = {}, padW = X.padW = Math.max(1, ww * 0.1), padB = X.padB = Math.max(0.6, bw * 0.07);
+    var gmS = Math.ceil((6 + 9 * T.glow) * S * pr), gmL = Math.ceil((12 + 18 * T.glow) * S * pr);
+    ['R', 'L'].forEach(function (h) {
+      [0, 1].forEach(function (blk) {
+        var c = blk ? mix(C[h], RGB_K, 0.2) : C[h], w = blk ? bw - 2 * padB : ww - 2 * padW, rad = Math.min(T.radius * S, w * 0.42);
+        items[h + blk + 'f'] = luxBody(c, w * pr, rad * pr, false, pr);
+        items[h + blk + 'o'] = luxBody(c, w * pr, rad * pr, true, pr);
+        items[h + blk + 'g'] = luxGlow(X.glow[h], w * pr, rad * pr, gmS);
+        items[h + blk + 'G'] = luxGlow(mix(X.glow[h], RGB_W, 0.12), w * pr, rad * pr, gmL);
+      });
+      var gc = X.glow[h];
+      items['dot' + h] = luxRadial(gc, 128, [[0, 0.8, 1], [0.08, 0.5, 0.85], [0.22, 0.15, 0.42], [0.42, 0, 0.15], [0.66, 0, 0.04], [1, 0, 0]]);
+      items['soft' + h] = luxRadial(gc, 128, [[0, 0, 1], [0.12, 0, 0.86], [0.25, 0, 0.62], [0.38, 0, 0.38], [0.5, 0, 0.2], [0.62, 0, 0.09], [0.75, 0, 0.035], [0.88, 0, 0.01], [1, 0, 0]]);
+      items['spark' + h] = luxRadial(gc, Math.max(16, Math.min(64, Math.round(14 * S * pr))), [[0, 0.9, 1], [0.1, 0.6, 0.8], [0.26, 0.2, 0.32], [0.5, 0, 0.08], [0.75, 0, 0.02], [1, 0, 0]]);
+      items['beam' + h] = luxBeam(gc);
+    });
+    X.atlas = packAtlas(items);
+
+    // ---------------------------------------------------------- keyboard
+    var iv = L.ivory, eb = L.ebony;
+    X.gap = Math.max(1 / pr, ww * 0.045); X.foot = Math.max(1, 1.6 * S); X.wr = Math.min(3.2 * S, ww / 5);
+    X.bh = Math.round(kbH * 0.63); X.br = Math.min(2.6 * S, bw / 4.5); X.feltH = Math.max(2, 3 * S);
+    X.lineH = Math.max(1 / pr, 1.1 * S);
+    var IVP = [0, 0.05, 0.45, 0.87, 0.895, 0.912, 1];
+    // white keys (+ the bed between them)
+    var kw = X.kbW = makeCanvas(W * pr, kbH * pr), k = kw.getContext('2d');
+    k.setTransform(pr, 0, 0, pr, 0, -hitY * pr);
+    k.fillStyle = L.bed; k.fillRect(0, hitY, W, kbH);
+    var gw = k.createLinearGradient(0, hitY, 0, H);
+    for (i = 0; i < IVP.length; i++) gw.addColorStop(IVP[i], iv[i]);
+    var side = Math.max(1 / pr, 0.7 * S);
+    for (p = this.lo; p <= this.hi; p++) {
+      if (isBlack(p)) continue;
+      var x0 = this.kx[p] + X.gap / 2, w0 = this.kw[p] - X.gap;
+      k.fillStyle = gw; k.beginPath(); rrBottom(k, x0, hitY, w0, kbH - X.foot, X.wr); k.fill();
+      k.fillStyle = 'rgba(255,255,255,0.22)'; k.fillRect(x0, hitY, side, (kbH - X.foot) * 0.89);
+      k.fillStyle = 'rgba(0,0,0,0.1)'; k.fillRect(x0 + w0 - side, hitY, side, (kbH - X.foot) * 0.89);
+    }
+    // light falls off towards both ends of the keyboard
+    var fo = k.createLinearGradient(0, 0, W, 0);
+    fo.addColorStop(0, 'rgba(0,0,0,0.26)'); fo.addColorStop(0.22, 'rgba(0,0,0,0.06)'); fo.addColorStop(0.5, 'rgba(0,0,0,0)');
+    fo.addColorStop(0.78, 'rgba(0,0,0,0.06)'); fo.addColorStop(1, 'rgba(0,0,0,0.26)');
+    k.fillStyle = fo; k.fillRect(0, hitY, W, kbH);
+    // black keys with their soft shadows on the white ones
+    var kb = X.kbB = makeCanvas(W * pr, kbH * pr), q = kb.getContext('2d');
+    q.setTransform(pr, 0, 0, pr, 0, -hitY * pr);
+    var gb = q.createLinearGradient(0, hitY, 0, hitY + X.bh);
+    [[0, eb[0]], [0.79, eb[1]], [0.805, eb[2]], [0.9, eb[3]], [1, eb[4]]].forEach(function (s) { gb.addColorStop(s[0], s[1]); });
+    for (p = this.lo; p <= this.hi; p++) {
+      if (!isBlack(p)) continue;
+      var bx = this.kx[p], bwid = this.kw[p];
+      q.save();
+      q.shadowColor = 'rgba(0,0,0,0.55)'; q.shadowBlur = 8 * S * pr; q.shadowOffsetX = 2 * S * pr; q.shadowOffsetY = 3.5 * S * pr;
+      q.fillStyle = '#000'; q.beginPath(); rr(q, bx, hitY - 2, bwid, X.bh + 2, X.br); q.fill();
+      q.restore();
+      q.fillStyle = gb; q.beginPath(); rr(q, bx, hitY - 2, bwid, X.bh + 2, X.br); q.fill();
+      var fg = q.createLinearGradient(bx, 0, bx + bwid, 0);
+      fg.addColorStop(0, 'rgba(255,255,255,0)'); fg.addColorStop(0.22, 'rgba(255,255,255,0.075)');
+      fg.addColorStop(0.5, 'rgba(255,255,255,0.03)'); fg.addColorStop(1, 'rgba(255,255,255,0)');
+      q.fillStyle = fg; q.beginPath(); rr(q, bx + bwid * 0.1, hitY, bwid * 0.8, X.bh * 0.79, X.br * 0.8); q.fill();
+      q.fillStyle = 'rgba(255,255,255,0.15)';
+      q.fillRect(bx + bwid * 0.1, hitY + X.bh * 0.79, bwid * 0.8, Math.max(1 / pr, 0.8 * S));
+    }
+    // pressed keys, lit by their note's colour
+    X.pw = {}; X.pb = {};
+    ['R', 'L'].forEach(function (h) {
+      var c = X.key[h], pw = G.createLinearGradient(0, hitY, 0, H);
+      [[0, mix(c, RGB_K, 0.45)], [0.04, mix(c, RGB_W, 0.62)], [0.22, mix(c, RGB_W, 0.3)], [0.6, c], [0.87, mix(c, RGB_K, 0.16)],
+       [0.895, mix(c, RGB_W, 0.3)], [0.912, mix(c, RGB_K, 0.28)], [1, mix(c, RGB_K, 0.55)]].forEach(function (s) { pw.addColorStop(s[0], rgba(s[1], 1)); });
+      X.pw[h] = pw;
+      var pb = G.createLinearGradient(0, hitY, 0, hitY + X.bh);
+      [[0, mix(c, RGB_K, 0.74)], [0.5, mix(c, RGB_K, 0.5)], [0.79, mix(c, RGB_K, 0.28)], [0.805, mix(c, RGB_W, 0.12)],
+       [0.9, mix(c, RGB_K, 0.35)], [1, mix(c, RGB_K, 0.6)]].forEach(function (s) { pb.addColorStop(s[0], rgba(s[1], 1)); });
+      X.pb[h] = pb;
+    });
+    var fs = G.createLinearGradient(0, hitY + X.feltH, 0, hitY + X.feltH + 12 * S);
+    fs.addColorStop(0, 'rgba(0,0,0,0.5)'); fs.addColorStop(1, 'rgba(0,0,0,0)');
+    X.feltShade = fs;
+    var hl = G.createLinearGradient(0, 0, W, 0);
+    hl.addColorStop(0, rgba(C.h1, 0.9)); hl.addColorStop(1, rgba(C.h2, 0.9));
+    this.gHit = hl;
+  };
+
+  // an atlas sprite stretched to a rectangle
+  Renderer.prototype._spr = function (s, x, y, w, h) {
+    this.g.drawImage(this.X.atlas.img, s.sx, s.sy, s.sw, s.sh, x, y, w, h);
+  };
+
+  // a note body: 3-slice sprite s, shape at x (left), y (top), height h (css px)
+  Renderer.prototype._slice = function (s, x, y, h) {
+    var g = this.g, img = this.X.atlas.img, k = 1 / this.pr;
+    var dx = x - s.m * k, dw = s.sw * k, inner = (s.cap - s.m) * k, capC = s.cap * k, ov = s.ov * k, mid = s.sy + s.cap + 1;
+    if (h >= 2 * inner) {
+      var midT = y + inner, midB = y + h - inner;
+      g.drawImage(img, s.sx, s.sy, s.sw, s.cap, dx, y - s.m * k, dw, capC);
+      g.drawImage(img, s.sx, s.sy + s.sh - s.cap, s.sw, s.cap, dx, midB, dw, capC);
+      g.drawImage(img, s.sx, mid, s.sw, 2, dx, midT - ov, dw, midB - midT + 2 * ov);
+    } else {
+      // shorter than its two rounded ends: squash the caps
+      var f = h / (2 * inner), cf = capC * f, mf = s.m * k * f;
+      g.drawImage(img, s.sx, s.sy, s.sw, s.cap, dx, y - mf, dw, cf);
+      g.drawImage(img, s.sx, s.sy + s.sh - s.cap, s.sw, s.cap, dx, y + h + mf - cf, dw, cf);
+      if (ov) g.drawImage(img, s.sx, mid, s.sw, 2, dx, y + h / 2 - ov, dw, 2 * ov);
+    }
+  };
+
+  // a note halo (additive): long notes 3-slice, short ones the two caps cut at the middle
+  Renderer.prototype._glow = function (s, x, y, h) {
+    var g = this.g, img = this.X.atlas.img, pr = this.pr, k = 1 / pr;
+    var dx = x - s.m * k, dw = s.sw * k, inner = (s.cap - s.m) * k;
+    if (h >= 2 * inner) {
+      var capC = s.cap * k, midT = y + inner, midB = y + h - inner;
+      g.drawImage(img, s.sx, s.sy, s.sw, s.cap, dx, y - s.m * k, dw, capC);
+      if (midB > midT) g.drawImage(img, s.sx, s.sy + s.cap + 1, s.sw, 2, dx, midT, dw, midB - midT);
+      g.drawImage(img, s.sx, s.sy + s.sh - s.cap, s.sw, s.cap, dx, midB, dw, capC);
+    } else {
+      var rows = s.m + h / 2 * pr;
+      g.drawImage(img, s.sx, s.sy, s.sw, rows, dx, y - s.m * k, dw, rows * k);
+      g.drawImage(img, s.sx, s.sy + s.sh - rows, s.sw, rows, dx, y + h / 2, dw, rows * k);
+    }
+  };
+
+  // pass 0: halo, pass 1: body (+ name)
+  Renderer.prototype._luxNote = function (n, t, pass) {
+    var X = this.X, A = X.atlas, p = n.pitch, b = isBlack(p) ? 1 : 0, pad = b ? X.padB : X.padW;
+    var x = this.kx[p] + pad, w = this.kw[p] - 2 * pad;
+    var yb = this.hitY - (n.start - t) * this.P, yt = this.hitY - (n.end - t) * this.P;
+    var h = Math.max(this.minH, yb - yt), y = yb - h, on = n.start <= t, hk = n.hand === 'L' ? 'L' : 'R';
+    if (y > this.hitY || yb < -80 * this.S) return;
+    if (pass === 0) {
+      var a = on ? X.gOn * (0.75 + 0.5 * Math.exp(-(t - n.start) / 0.22)) : X.gFall * (0.45 + 0.55 * n.vel / 127);
+      this.g.globalAlpha = clamp(a, 0, 1);
+      this._glow(A[hk + b + (on ? 'G' : 'g')], x, y, h);
+      return;
+    }
+    this._slice(A[hk + b + (on ? 'o' : 'f')], x, y, h);
+    if (this.o.labels === 'notes' || this.o.labels === 'both') {
+      var g = this.g, fs = Math.min(w * 0.52, 13 * this.S);
+      if (fs >= 7 && h > fs * 1.5) {
+        g.font = '700 ' + fs.toFixed(1) + 'px ' + this.font;
+        g.textAlign = 'center'; g.textBaseline = 'bottom';
+        g.fillStyle = 'rgba(12,8,14,0.72)';
+        var nm = NOTE_NAMES[p % 12];
+        g.fillText(w > fs * 1.7 ? nm : nm.charAt(0), x + w / 2, yb - 3 * this.S);
+        g.textAlign = 'left';
+      }
+    }
+  };
+
+  Renderer.prototype._drawLux = function (t, dt, info) {
+    var g = this.g, T = this.T, C = this.C, X = this.X, A = X.atlas, S = this.S, W = this.W, H = this.H, P = this.P;
+    var hitY = this.hitY, kbH = this.kbH, song = this.song, o = this.o, i, n, p, h;
+    var spawn = o.particles && !o.reduced && (!info || info.spawn !== false) && dt > 0 && dt < 0.25;
+    g.setTransform(this.pr, 0, 0, this.pr, 0, 0);
+    g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+    g.drawImage(this.bgLayer, 0, 0, W, H);
+    var tTop = t + hitY / P;
+
+    // visible notes and the keys they hold down
+    var notes = song.notes, iEnd = upperBound(notes, tTop, 'start');
+    var kh = this.keyHand, kst = this.keyStart, kv = this.keyVel, vis = this._vis || (this._vis = []), nOn = 0;
+    vis.length = 0;
+    for (p = 0; p < 128; p++) { kh[p] = null; kv[p] = 0; }
+    for (i = iEnd - 1; i >= 0; i--) {
+      n = notes[i];
+      if (n.start < t - song.maxNoteLen - 0.01) break;
+      if (n.end <= t || n.pitch < this.lo || n.pitch > this.hi) continue;
+      if (n.start <= t) {
+        if (!kh[n.pitch]) nOn++;
+        if (!kh[n.pitch] || n.start > kst[n.pitch]) { kh[n.pitch] = n.hand === 'L' ? 'L' : 'R'; kst[n.pitch] = n.start; kv[n.pitch] = n.vel; }
+        if (spawn && n.start > this.lastT) this._luxSpawn(n);
+      }
+      vis.push(n);
+    }
+
+    // the pressed keys light up the haze above the keyboard
+    g.globalCompositeOperation = 'lighter';
+    if (nOn) {
+      var amb = 0.16 / Math.sqrt(nOn), aw = 420 * S, ah = 320 * S;
+      for (p = this.lo; p <= this.hi; p++) {
+        if (!(h = kh[p])) continue;
+        g.globalAlpha = clamp(amb * (0.5 + 0.7 * Math.exp(-(t - kst[p]) / 0.4)) * (0.55 + kv[p] / 280), 0, 1);
+        this._spr(A['soft' + h], this.kx[p] + this.kw[p] / 2 - aw / 2, hitY - ah * 0.5, aw, ah);
+      }
+      g.globalAlpha = 1;
+    }
+    g.globalCompositeOperation = 'source-over';
+
+    // bar lines + numbers
+    var ms = song.measures;
+    if (o.bars && T.bars && ms.length) {
+      g.font = '600 ' + Math.round(10 * S + 1) + 'px ' + this.font;
+      g.textBaseline = 'bottom';
+      var bh = Math.max(1 / this.pr, 0.8 * S);
+      for (i = upperBound(ms, t - 0.01, 't'); i < ms.length && ms[i].t <= tTop; i++) {
+        var my = hitY - (ms[i].t - t) * P;
+        g.fillStyle = rgba(C.line, T.bars);
+        g.fillRect(0, my, W, bh);
+        var num = ms[i].n + (o.firstBar - 1);
+        if (num >= 1) { g.fillStyle = rgba(C.muted, 0.45); g.fillText(String(num), 10 * S, my - 3 * S); }
+      }
+    }
+    // pedal lane (right edge)
+    var sp = song.pedalSpans;
+    if (o.pedal && sp.length) {
+      g.fillStyle = rgba(mix(C.h1, C.h2, 0.5), 0.4);
+      for (i = 0; i < sp.length; i++) {
+        if (sp[i].end < t || sp[i].start > tTop) continue;
+        var y0 = Math.max(0, hitY - (sp[i].end - t) * P), y1 = Math.min(hitY, hitY - (sp[i].start - t) * P);
+        if (y1 - y0 < 1) continue;
+        g.beginPath(); rr(g, W - 6 * S, y0, 3 * S, y1 - y0, 1.5 * S); g.fill();
+      }
+    }
+
+    // notes: every halo first (additive), then the falling bodies, then the sounding ones
+    g.save();
+    g.beginPath(); g.rect(0, 0, W, hitY); g.clip();
+    g.globalCompositeOperation = 'lighter';
+    for (i = 0; i < vis.length; i++) this._luxNote(vis[i], t, 0);
+    g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+    for (i = 0; i < vis.length; i++) if (vis[i].start > t) this._luxNote(vis[i], t, 1);
+    for (i = 0; i < vis.length; i++) if (vis[i].start <= t) this._luxNote(vis[i], t, 1);
+    g.restore();
+
+    // shafts of light rising from the pressed keys
+    g.globalCompositeOperation = 'lighter';
+    for (p = this.lo; p <= this.hi; p++) {
+      if (!(h = kh[p])) continue;
+      var fl = Math.exp(-(t - kst[p]) / 0.16) * (0.4 + 0.6 * kv[p] / 127);
+      var bwid = this.kw[p] * 1.5 + 4 * S, bht = 150 * S;
+      g.globalAlpha = clamp(T.beam * (0.6 + 1.2 * fl), 0, 1);
+      this._spr(A['beam' + h], this.kx[p] + this.kw[p] / 2 - bwid / 2, hitY - bht, bwid, bht);
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+
+    this._luxKeys(t);
+
+    if (this.particles.length) this._luxParticles(dt);
+    if (o.titleCard || o.progress || o.watermark) this._overlay(t, info || {});
+    this.lastT = t;
+  };
+
+  Renderer.prototype._luxKeys = function (t) {
+    var g = this.g, X = this.X, A = X.atlas, T = this.T, S = this.S, W = this.W, H = this.H, hitY = this.hitY, kbH = this.kbH;
+    var kh = this.keyHand, kst = this.keyStart, kv = this.keyVel, p, x, w, h;
+    g.drawImage(X.kbW, 0, hitY, W, kbH);
+    for (p = this.lo; p <= this.hi; p++) {
+      if (isBlack(p) || !(h = kh[p])) continue;
+      x = this.kx[p]; w = this.kw[p];
+      g.fillStyle = X.pw[h];
+      g.beginPath(); rrBottom(g, x + X.gap / 2, hitY, w - X.gap, kbH - X.foot, X.wr); g.fill();
+    }
+    g.drawImage(X.kbB, 0, hitY, W, kbH);
+    for (p = this.lo; p <= this.hi; p++) {
+      if (!isBlack(p) || !(h = kh[p])) continue;
+      x = this.kx[p]; w = this.kw[p];
+      g.fillStyle = X.pb[h];
+      g.beginPath(); rr(g, x, hitY - 2, w, X.bh + 2, X.br); g.fill();
+      g.fillStyle = 'rgba(255,255,255,0.22)';
+      g.fillRect(x + w * 0.1, hitY + X.bh * 0.79, w * 0.8, Math.max(1 / this.pr, 0.8 * S));
+    }
+    // felt strip and its shadow, the hit line on top
+    g.fillStyle = this.T.lux.felt; g.fillRect(0, hitY, W, X.feltH);
+    g.fillStyle = X.feltShade; g.fillRect(0, hitY + X.feltH, W, 12 * S);
+    g.fillStyle = this.gHit; g.fillRect(0, hitY - X.lineH, W, X.lineH);
+
+    // light spilling onto the keys + a bloom where each note lands
+    g.globalCompositeOperation = 'lighter';
+    for (p = this.lo; p <= this.hi; p++) {
+      if (!(h = kh[p])) continue;
+      var fl = Math.exp(-(t - kst[p]) / 0.16) * (0.4 + 0.6 * kv[p] / 127), cx = this.kx[p] + this.kw[p] / 2, kw = this.kw[p];
+      var sw = kw * 4 + 26 * S, sh = kbH * 1.1;
+      g.globalAlpha = clamp((0.2 + 0.35 * fl) * T.glow, 0, 1);
+      this._spr(A['soft' + h], cx - sw / 2, hitY - sh * 0.32, sw, sh);
+      var fw = kw * 3.6 + 46 * S, fh = 18 * S + 56 * S * fl;
+      g.globalAlpha = clamp((0.28 + 0.8 * fl) * T.glow, 0, 1);
+      this._spr(A['dot' + h], cx - fw / 2, hitY - fh / 2, fw, fh);
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+
+    // key names / middle C
+    var lab = this.o.labels === 'keys' || this.o.labels === 'both';
+    if (lab || this.whiteW > 9) {
+      var fs = clamp(this.whiteW * 0.42, 7, 15 * S);
+      g.font = '650 ' + fs.toFixed(1) + 'px ' + this.font;
+      g.textAlign = 'center'; g.textBaseline = 'bottom';
+      for (p = this.lo; p <= this.hi; p++) {
+        if (isBlack(p)) continue;
+        var isC = p % 12 === 0;
+        if (!lab && p !== 60) continue;
+        if (lab && !isC && this.whiteW < 20) continue;
+        x = this.kx[p] + this.kw[p] / 2;
+        if (lab) { g.fillStyle = kh[p] ? 'rgba(255,255,255,0.92)' : X.label; g.fillText(isC ? noteName(p) : NOTE_NAMES[p % 12], x, H - 7 * S); }
+        else { g.beginPath(); g.arc(x, H - 10 * S, 2.1 * S, 0, Math.PI * 2); g.fillStyle = kh[p] ? 'rgba(255,255,255,0.5)' : 'rgba(20,14,12,0.28)'; g.fill(); }
+      }
+      g.textAlign = 'left';
+    }
+  };
+
+  // particles when a note starts: k 0 = spark (crisp core, halo, motion trail),
+  // 1 = mote (soft, slow), 2 = mist (a large faint puff). Seeded by the note: an
+  // export renders the same particles every time.
+  Renderer.prototype._luxSpawn = function (n) {
+    var ps = this.particles;
+    if (ps.length > 1600) return;
+    var S = this.S, w = this.kw[n.pitch], x = this.kx[n.pitch] + w / 2, y = this.hitY - 1.5 * S;
+    var r = mulberry32(n.i * 7919 + 17), kv = 0.35 + 0.65 * n.vel / 127, h = n.hand === 'L' ? 'L' : 'R', life, i;
+    var k = 4 + Math.round(7 * kv);
+    for (i = 0; i < k; i++) {
+      life = 0.5 + r() * 1.0;
+      ps.push({ k: 0, h: h, x: x + (r() - 0.5) * w * 0.9, y: y, vx: (r() - 0.5) * 80 * S, vy: -(50 + r() * r() * 280 * kv) * S,
+                life: life, max: life, s: (0.75 + r() * 0.85) * S, drag: 1.3 + r() * 1.5, buoy: (12 + r() * 26) * S,
+                ph: r() * 6.283, fq: 2.5 + r() * 5, sw: (r() - 0.5) * 30 * S, tw: 8 + r() * 16, a: 0 });
+    }
+    if (ps.length < 1400 && r() < 0.8) {
+      life = 1.3 + r() * 1.5;
+      ps.push({ k: 1, h: h, x: x + (r() - 0.5) * w * 1.4, y: y - r() * 8 * S, vx: (r() - 0.5) * 18 * S, vy: -(14 + r() * 36) * S,
+                life: life, max: life, s: (1.6 + r() * 2.6) * S, drag: 0.5, buoy: 5 * S, ph: r() * 6.283, fq: 0.8 + r() * 1.6,
+                sw: (r() - 0.5) * 16 * S, tw: 0, a: 0 });
+    }
+    if (ps.length < 1400 && n.vel > 28) {
+      life = 1.2 + r() * 1.0;
+      ps.push({ k: 2, h: h, x: x + (r() - 0.5) * w, y: y - 6 * S, vx: (r() - 0.5) * 12 * S, vy: -(12 + r() * 22) * S,
+                life: life, max: life, s: (17 + r() * 15) * S * (0.7 + 0.3 * kv), drag: 0.7, buoy: 3 * S, ph: r() * 6.283,
+                fq: 0.6 + r() * 0.8, sw: (r() - 0.5) * 10 * S, tw: 0, a: 0 });
+    }
+  };
+
+  Renderer.prototype._luxParticles = function (dt) {
+    var g = this.g, X = this.X, A = X.atlas, S = this.S, ps = this.particles, keep = [], i, pt, age, sz;
+    for (i = 0; i < ps.length; i++) {
+      pt = ps[i];
+      pt.life -= dt;
+      if (pt.life <= 0) continue;
+      var dr = Math.exp(-pt.drag * dt);
+      age = pt.max - pt.life;
+      pt.vx *= dr; pt.vy = pt.vy * dr - pt.buoy * dt;
+      pt.x += (pt.vx + Math.sin(pt.ph + age * pt.fq) * pt.sw) * dt; pt.y += pt.vy * dt;
+      var fin = Math.min(1, age / (pt.k === 2 ? 0.3 : 0.05)), f = pt.life / pt.max;
+      pt.a = fin * f * Math.sqrt(f);
+      if (pt.k === 0) pt.a *= 0.74 + 0.26 * Math.sin(age * pt.tw + pt.ph);
+      keep.push(pt);
+    }
+    this.particles = ps = keep;
+    g.globalCompositeOperation = 'lighter';
+    // mist and motes
+    for (i = 0; i < ps.length; i++) {
+      pt = ps[i];
+      if (pt.k === 0) continue;
+      age = pt.max - pt.life;
+      if (pt.k === 2) { sz = pt.s * 2 * (1 + age * 0.55); g.globalAlpha = clamp(pt.a * 0.085, 0, 1); this._spr(A['soft' + pt.h], pt.x - sz / 2, pt.y - sz / 2, sz, sz); }
+      else { sz = pt.s * 2.4; g.globalAlpha = clamp(pt.a * 0.32, 0, 1); this._spr(A['dot' + pt.h], pt.x - sz / 2, pt.y - sz / 2, sz, sz); }
+    }
+    // motion trails of the sparks
+    g.lineCap = 'round';
+    var hand = '';
+    for (i = 0; i < ps.length; i++) {
+      pt = ps[i];
+      if (pt.k !== 0) continue;
+      var tx = pt.vx * 0.045, ty = pt.vy * 0.045;
+      if (tx * tx + ty * ty < 4 * S * S) continue;
+      if (pt.h !== hand) { hand = pt.h; g.strokeStyle = X.trail[hand]; }
+      g.lineWidth = pt.s * 0.8;
+      g.globalAlpha = clamp(pt.a * 0.3, 0, 1);
+      g.beginPath(); g.moveTo(pt.x, pt.y); g.lineTo(pt.x - tx, pt.y - ty); g.stroke();
+    }
+    // halos, then the crisp cores
+    for (i = 0; i < ps.length; i++) {
+      pt = ps[i];
+      if (pt.k !== 0) continue;
+      sz = pt.s * 8;
+      g.globalAlpha = clamp(pt.a * 0.7, 0, 1);
+      this._spr(A['spark' + pt.h], pt.x - sz / 2, pt.y - sz / 2, sz, sz);
+    }
+    g.fillStyle = X.sparkCore;
+    for (i = 0; i < ps.length; i++) {
+      pt = ps[i];
+      if (pt.k !== 0) continue;
+      sz = pt.s * 1.15;
+      g.globalAlpha = clamp(pt.a, 0, 1);
+      g.fillRect(pt.x - sz / 2, pt.y - sz / 2, sz, sz);
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
   };
 
   // ======================================================================== video export

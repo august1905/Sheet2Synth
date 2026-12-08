@@ -103,11 +103,17 @@ locked to the audio clock, so the motion is smooth and the notes hit the keys ex
 they sound. **Original** and **Both** play the recording on the piano's own audio clock
 (sample-exact at 1x; at other speeds a pitch-preserving fallback follows it).
 
-The palette button (or `D`) opens the design panel: 9 designs (Recital, the default, plus
-Aurora, Neon, Classic, Midnight, Sunset, Mono, Paper, Galaxy), note speed, note names on the notes and/or keys,
+The palette button (or `D`) opens the design panel: 10 designs (Recital, the default, plus
+Aurora, Neon, Classic, Midnight, Sunset, Cyberpunk, Mono, Paper, Galaxy), note speed, note names on the notes and/or keys,
 88 keys or the song's range, particles, bar lines, and **Clean view** (controls fade out
 while playing). `F` toggles full screen, `N` cycles note names, `C` clean view. The choice
 is remembered.
+
+**Sunset** and **Cyberpunk** (a black-and-white, blue-tinted Sunset) are the high-end
+designs: shaded notes with a soft glow, fine sparks with light trails, mist and light
+shafts where the notes land, and a lit keyboard with glossy black keys. Their notes, glows
+and keyboard are rendered once at the screen's (or the video's) full resolution, so they
+stay crisp up to 4K and cost no more per frame than the other designs.
 
 ## Video export (YouTube)
 
