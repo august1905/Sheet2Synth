@@ -435,7 +435,9 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
                     notes.append(n)
                     last[(hand, p)] = [n, key_ in tout and not grace]
         meta.append({"start": pos, "len": L, "chords": m["chords"],
-                     "chunk": m["chunk"], "nominal": ts_len})
+                     "chunk": m["chunk"], "nominal": ts_len,
+                     # the bar's place in its chunk's MusicXML (two joined: the first's)
+                     "index": m.get("index"), "merged": bool(m.get("merged"))})
         chunk_beats[m["chunk"]] += L
         pos += L
     return notes, meta, chunk_beats

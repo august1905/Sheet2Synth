@@ -265,6 +265,139 @@ or within 0.001 (Ballade 0.810 -> 0.812); Delusion 0.546 -> 0.538 (two
 notes held longer, the aligner's pitch fixes 32 -> 28: the jazz font song,
 not chased).
 
+## The recording chooses among the reader's readings (2026-12-09)
+
+The rhythm solver ranks every reading of a bar by picture cost; until now
+only the cheapest was used and the rest (`alternatives` in the
+`.reader.json`) went unread. Now the recording gets a say where the reader
+is in doubt. As a general rule, for every song:
+
+1. **The reader writes its other readings.** For each bar, the next three
+   solutions that *sound* different from its choice (rests alone don't
+   count: the recording can't hear them) are written as whole systems,
+   `<stem>.alt<k>.musicxml` (k = 1..3), with their notes in the
+   `.reader.json` (`measures[].readings`). Its choice, `conf` and `pconf`
+   are unchanged (Anomalie's 22 systems: byte-identical MusicXML).
+2. **A first alignment** of the reader's choices, as before.
+3. **Which bars are asked about** (`readings.choose`): bars the reader was
+   unsure of (`conf` < 0.5), bars the sheet check says don't add up, and
+   bars the alignment found played elsewhere than written (notes moved in
+   the bar, displaced by the tempo curve, or the bar repaired for its
+   length). Bars the sheet check renumbered (joined) are skipped.
+4. **Each reading is scored against the recording** (`readings.score_bar`):
+   every struck note gets the time the bar's place in the recording gives
+   it (the tempo curve between its downbeat and the next) and is matched,
+   pitch by pitch and in order, to the recorded onsets there that no other
+   bar's notes took. A note costs how far it is from its onset in windows
+   of 0.6 quarter (1 if none is near); every recorded onset in the bar that
+   no note accounts for costs 1. A bar played twice (repeats) adds up both.
+5. **The rule** (`readings.decide`): the reading the recording finds
+   cheapest replaces the reader's choice only if
+   - it costs at least 0.6 less, and 0.4 less per note it places
+     differently (notes count as moved by time, not by written fraction:
+     an overfull bar squeezed into its place moves every note), plus 0.1
+     per unit of picture cost it adds;
+   - at least 60% of the notes it places differently are heard within half
+     a window of where it puts them, and at most 40% of the reader's notes
+     it moves are heard where the reader puts them (the recording must
+     confirm the reading *and* contradict the reader's);
+   - it drops none of the reader's notes (it strikes every pitch at least as
+     often): the recording can confirm a note, not its absence (the
+     transcription misses notes in dense chords).
+   Otherwise the reader's choice stays.
+6. **The chosen readings are spliced in** (`readings.apply`, with
+   `omrfix.splice`, as the sheet check splices Audiveris's re-reads):
+   `<stem>.heard.musicxml` and `<stem>.heard.reader.json` (the bar keeps
+   `heard: {k, was}`); the systems are read, checked, given their pitch
+   confidence and stitched again, and the final alignment runs on that.
+   Every scored bar, with the recording's window and onsets for the doubted
+   ones, goes to `work/omr/readings.json`.
+
+No note is invented: a reading has the notes the picture shows; only their
+times and lengths differ, or which of them the solver kept. A reading may
+add a note the reader's choice left out (if the recording plays it where
+the reading puts it) but never drop one.
+
+| Where | What went wrong | Rule now (test) |
+|---|---|---|
+| Gymnopédie bar 56 (system 9) | A long stem with an accent on top was read as a barline: one 3/4 bar became 3 beats (the tied B, the bass G) + 2 (C♯, D over the half-note chord). The reader made the 2-beat half add up by pushing D from beat 2 to beat 3 (a gap); 80 bars instead of 79, the D unheard | The recording plays D on beat 2: the reading with the bar as printed (2 beats) is taken; the sheet check then sees a bar cut in two and joins the halves: one bar, as printed (`test_the_pipeline_reads_the_bar_the_way_the_recording_plays_it`, `test_the_recording_playing_another_reading_chooses_it`; real bar: `test_gymnopedie_bar_56_d_on_beat_2_as_played`) |
+| Anomalie bar 5 | Sixteenths and eighths beamed below the staff read as quarters: 23/4 in a 4/4 bar. Every 4-beat reading gets the second half right but drops one of the first half's chords | A reading that drops a note is never taken (here the pianist plays the chord: onset F1 0.614 -> 0.608 when a first draft took it): the reader's reading stays and the alignment repairs its timing (`test_a_reading_that_drops_a_chord_the_recording_plays_is_not_chosen`) |
+| Delusion bars 26, 52 (printed 27, 53) | Bar 26: beat 3's G♯3 and G♯4–G♯5 (tied over); bar 53: C5 then F4 over two C4s. The transcription hears only G♯5 (bar 26) and only F4+C4, on the downbeat (bar 53): readings that drop the unheard notes (and move F4 to the downbeat) fit it better | The draft rule took both, against the print. The recording's silence is no evidence: a reading that drops one of the reader's notes is never taken (`test_delusion_bar_26_a_reading_dropping_a_printed_chord_is_not_chosen`) |
+| Delusion bars 54, 60 (printed 55, 61) | Beat 3's half-note chord left out (bar 55: A♭3, D♭4, A♭4) or read without B♭4 (bar 61) | The recording plays them on beat 3: the readings that add A♭3 (bar 55) and B♭4 (bar 61), as printed, are taken (the reading with bar 55's whole chord costs a little more: the transcription doesn't hear its A♭4) |
+| Hisaishi bar 22 | Bb5 on beat 3 tied over, then two sixteenths on 3½ and 3¾, read as triplets | As printed and played: taken (`test_hisaishi_bar_22_the_tied_eighth_and_the_sixteenths_as_played`) |
+| Hisaishi bar 40 (printed 41) | The left hand's chord after three eighths read on 1¼ | On 1½, as printed and played: taken |
+| Anomalie bar 19 | A sixteenth the net missed between two F♯s: each reading has one F♯, at one of the two places the pianist plays one | A gain of a third of a window is no evidence (both readings are half right): the reader's choice stays (`test_an_ambiguous_recording_keeps_the_reader_s_choice`) |
+| Ballade bars 41, 42 | Under each half bar's left-hand octave, an open half note on beat 2 (with the chord above it) was put on beat 1, doubling a note there | The recording plays it on beat 2: taken |
+| Ballade bar 93 | The last five notes read as sixteenths: the 6/4 bar a beat short | Read as eighths (the left hand's rests fall with them): taken |
+| Ballade bar 191 (Meno mosso) | The left hand's repeated D's read on the off-beats | On beats 2, 3, 5 and 6, as printed and played: taken (`test_ballade_bar_191_left_hand_on_the_beats_as_played`) |
+| Ballade bar 178 | The left hand's arpeggio (12 eighths) read with a broken rhythm | A reading with one note where it is printed: taken (the rest of the bar is still wrong in every reading) |
+| Hugo bar 62 | The left hand's two groups of four eighths: the first read as a quarter and a triplet | Plain eighths, as printed and played: taken |
+| Ballade bar 185 | The left hand's 12 eighths read with a broken rhythm; every reading is wrong | Half the reader's moved notes are heard where it puts them: kept (the run with the first threshold took one; the final rule doesn't) |
+| Ballade bar 187 | The plain eighth arpeggio, played with rubato, fits the recording a little worse than a wrong reading (gain 0.75 on 2 notes) | The reader's notes are heard near where it puts them: not contradicted, kept. Accepting 0.3 per moved note instead of 0.4 would have flipped it (`test_ballade_bar_187_an_arpeggio_played_with_rubato_keeps_the_reader_s_choice`) |
+| Ballade bar 112 | The right hand's octaves between the left hand's chords (as printed, it seems) read with them | Not taken (gain 2.34 on 6 notes, 2.5 needed; half the reader's moved notes heard near its places): left to the recording's timing |
+| Scoring | Counting "moved" notes by written fraction called every note of an overfull bar moved (it is squeezed into its place); a reading that drops a chord only paid for the notes it has | Notes are moved when their *time* differs by more than 0.3 of a window; every recorded onset of the bar no note accounts for costs 1 |
+
+### Results (bench, 10 songs, reader engine)
+
+`python -X utf8 train/bench_e2e.py --engines reader` against `e2e_ties`
+(Hisaishi: `hisaishi_after`). Every song ran with this change; Gymnopédie,
+Anomalie, Ballade and Delusion were run again with the final rule (the
+others' decisions are the same under it, replayed from their
+`readings.json`). "heard/doubtful": bars read the way the recording plays
+them, of the bars asked about.
+
+| Song | heard/doubtful | bars | bad bars after | sheet notes | matched % | sheet-only | onset F1 50 ms |
+|---|---|---|---|---|---|---|---|
+| Gymnopédie | 1/29 | 80 -> 79 | 5 -> 3 | 458 | 98.0 -> 98.9 | 9 -> 5 | 0.9108 -> 0.9148 |
+| Anomalie | 0/28 | 52 | 5 | 1124 | 82.4 | 198 | 0.6144 |
+| Ballade | 5/177 | 261 | 81 -> 80 | 4822 -> 4823 | 92.9 -> 92.8 | 344 -> 345 | 0.8122 -> 0.8127 |
+| Cute | 0/7 | 78 | 1 | 1116 | 95.9 | 46 | 0.9211 |
+| Hugo | 1/17 | 65 | 5 | 773 | 98.2 | 14 | 0.7821 -> 0.7865 |
+| Season | 0/3 | 45 | 0 | 624 | 93.4 | 41 | 0.804 |
+| Sunny | 0/50 | 116 | 8 | 3140 | 82.4 | 552 | 0.5576 |
+| Skating | 0/27 | 148 | 0 | 1423 | 87.4 | 179 | 0.7608 |
+| Delusion | 2/58 | 89 | 19 | 868 -> 870 | 68.8 -> 68.9 | 271 | 0.5377 -> 0.5405 |
+| Hisaishi | 2/39 | 123 | 6 -> 5 | 1645 | 95.9 | 68 | 0.6553 -> 0.6575 |
+
+- 11 bars read again in 5 songs, each checked against the print: 9 right,
+  2 better but not right (Ballade 178, Delusion 54: no reading has the
+  whole bar). Onset F1 up on all 5, down on none; the other 5 songs read
+  nothing again and are unchanged.
+- No false flip: of the 617 bars with other readings that nothing doubted,
+  none would be re-read by the rule if asked (replayed from their scores in
+  `readings.json`: the false-positive control used for the thresholds).
+- Ballade's matched % shows 92.9 -> 92.8 with the same 4478 matched notes:
+  the doubled notes of bars 41 and 42 (merged by the aligner before) are now
+  on their own beats, one more sheet note; and bar 93's downbeat G5 goes
+  unheard (below).
+- Cost: one more alignment and sheet check per song where something is
+  doubted: 3-12 s (Ballade 11.5 s of 236).
+
+### What's left
+
+- **Bars no reading gets right.** The rule can only pick among the
+  solver's next three readings: Anomalie bar 5 (beams below the staff read
+  as quarters: every 4-beat reading drops a chord), Ballade 178 and 185
+  (left-hand arpeggios with a broken rhythm in every reading), Delusion 54
+  (the chord's upper notes). These need the reader itself: more readings,
+  or the glyphs it missed.
+- **The stitch's own rules apply to a re-read bar.** Ballade bar 93's chosen
+  reading has the left hand half a beat short of the bar (5½ of 6 beats);
+  the stitch takes a staff short by ¼-1 beat for a missed rest at its start
+  and shifts it right, so its eighths come half a beat late and the
+  downbeat G5, alone now, goes unheard. Scoring places each staff from the
+  bar's start; mirroring that shift would need each staff's length in
+  `.reader.json`.
+- **Ambiguous by nature.** Differences of a sixteenth (Anomalie bar 19) and
+  rubato (Ballade 187) are within what the tempo curve and the
+  transcription can tell apart: the reader's choice stays.
+- **Absence can't be confirmed.** A reading is never taken for dropping a
+  note, so a spurious note the reader keeps (a stray glyph read as a note)
+  is not removed by this rule.
+- Bars the sheet check joined or split (renumbered) are not asked about;
+  their bars are no longer the reader's.
+- Delusion is font-limited (jazz hand font) and not chased.
+
 ## Measures of "better"
 
 - Synthetic: note F1 and exact-bar rate vs Audiveris, by degradation type.

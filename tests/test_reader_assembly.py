@@ -558,6 +558,45 @@ def test_musicxml_round_trip_and_sheet_check(name, tmp_path):
         assert omrfix.bar_errors(root, i) == 0, f"bar {i} column errors"
 
 
+def test_other_readings_of_an_unsure_bar_are_written_for_the_recording(tmp_path):
+    """A dotted quarter whose dot the net missed: the reader restores the dot
+    (the bar adds up) but is unsure; the next readings that sound different
+    (no dot and a gap, ...) are written as whole systems, <stem>.altK.musicxml,
+    with their notes in the .reader.json, for the recording to choose from
+    (sheet2synth.readings)."""
+    import json
+    from sheet2synth import reader as R
+    spec = {"fifths": 0, "time": (4, 4), "staves": 2, "clefs": [G, Fc],
+            "measures": [{"voices": [(1, "C5/4. D5/8 E5/2"), (2, "C3/1")]},
+                         {"voices": [(1, "C5/1"), (2, "C3/1")]}]}
+    d = toy.engrave(spec)
+    d.glyphs.remove(next(g for g in d.glyphs if g.cls == "dot_augmentation"))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)                       # the reader's choice is the print
+    m = res.measures[0]
+    assert m.conf < 0.5 and len(m.readings) >= 2
+    sounds = [_notes(res, 0)]
+    for k in range(1, len(m.readings) + 1):
+        r = assemble.reading_measure(m, k)
+        sounds.append(sorted((F(e.onset), F(e.dur), n.midi) for e in r.events if e.kind == "chord" for n in e.notes))
+    assert len({tuple(x) for x in sounds}) == len(sounds)      # each sounds different
+    # the next one: the quarter as printed without its dot, D on beat 2
+    assert (F(1), F(1, 2), 74) in sounds[1]
+    R.write_outputs(res, str(tmp_path), "s")
+    rep = json.load(open(tmp_path / "s.reader.json", encoding="utf-8"))
+    rd = rep["measures"][0]["readings"]
+    assert [x["k"] for x in rd] == list(range(1, len(m.readings) + 1))
+    assert rep["measures"][1]["conf"] > 0.9            # a sure bar's other readings are far costlier
+    assert min(x["cost"] for x in rep["measures"][1]["readings"]) > max(x["cost"] for x in rd)
+    alt = score.read_chunk([str(tmp_path / rd[0]["file"])], 2)
+    best = score.read_chunk([str(tmp_path / "s.musicxml")], 2)
+    on = lambda mm: sorted((round(e[0], 3), p) for row in mm["staves"] if row  # noqa: E731
+                           for e in row["events"] if not e[3] for p in e[2])
+    assert on(alt["measures"][0]) != on(best["measures"][0])
+    assert (1.0, 74) in on(alt["measures"][0]) and (1.5, 74) in on(best["measures"][0])
+    assert {(float(F(n["onset"])), n["midi"]) for n in rd[0]["notes"]} >= {(1.0, 74)}
+
+
 def test_musicxml_shape_mirrors_audiveris(tmp_path):
     res, _, _ = _read(_spec("two_voices_late_entry"))
     xml = str(tmp_path / "s.musicxml")
