@@ -235,6 +235,36 @@ Anomalie, Cute, Sunny and Skating identical; Ballade 88 -> 81 bars that don't
 add up (onset F1 0.807 -> 0.810); Hugo 8 -> 5 (matched 97.5 -> 98.2%); Season
 1 -> 0.
 
+## Held notes played twice: Hisaishi's The Name of Life (2026-12-08)
+
+"The Name of Life (Joe Hisaishi Transcription and Harmonic Analysis)": two
+voices on most staves, notes tied from one voice's beat to the next, ties
+chained over three notes and over system breaks. Held notes came out
+struck again. The reader wrote the ties; reading them back lost them:
+
+| Where | What went wrong | Rule now (test) |
+|---|---|---|
+| `score.read_chunk` | music21's `stripTies` flattens a staff's voices and joins by adjacency: of 236 tie stops, 25 in 11 systems were struck again (chunk 1 bar 1: the E-flat and B-flat tied over beat 3) | Ties join note to note: a note with a tie stop continues the open tie of its own pitch on its staff, in any voice; a chord stays one event unless a tie lengthened part of it (`score.staff_events`; `test_tied_notes_in_two_voices_are_held_not_struck_again`, `test_a_chain_of_ties_over_the_barline_is_one_note`, `test_a_tie_with_no_note_to_end_on_does_not_join_a_later_one`) |
+| `score.stitch` | A tie from a system's last note into the next system (written as a tie stop on its first note) was never joined: 3 notes struck again on the downbeat | A tie stop with no tie open continues the same hand's note of that pitch tied out of the system before (`test_a_tie_over_the_system_break_is_one_note`) |
+| Reader, ties | An eighth tied to a quarter tied to a half: the two arcs meet over the quarter with a 4-pixel gap right at its centre, so the chain was read eighth -> half and the quarter played again (2 bars) | A gap in the arc over a same-pitch head is where two ties meet (`test_two_ties_meeting_over_a_head_with_a_gap_tie_through_it`) |
+
+The song converted again (old code vs new, same video): sheet notes 1666 ->
+1645, matched with the recording 95.1% -> 95.9%, sheet notes unheard 82 ->
+68, ties the aligner had to merge 18 -> 12, onset F1 0.654 -> 0.655. No tie
+the reader writes is struck twice any more. What is left: ties the net
+labels slur (an all-slur arc inside a bar stays a slur) or finds only in
+part (its ends short of the heads), about 8 in this song; the aligner
+merges them when the recording does not strike the note again. A rule for
+partly found arcs was tried on paper and dropped: a chord's ties passing
+over another voice's repeated notes look the same.
+
+The other 9 songs, same bench before and after: sheet notes down by 0-18
+(Sunny 3158 -> 3140), matched up on 7 (Ballade 92.6 -> 92.9%, Sunny 82.1 ->
+82.4%), ties the aligner merges down on 6 (Sunny 47 -> 41), onset F1 up
+or within 0.001 (Ballade 0.810 -> 0.812); Delusion 0.546 -> 0.538 (two
+notes held longer, the aligner's pitch fixes 32 -> 28: the jazz font song,
+not chased).
+
 ## Measures of "better"
 
 - Synthetic: note F1 and exact-bar rate vs Audiveris, by degradation type.

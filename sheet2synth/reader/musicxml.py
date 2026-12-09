@@ -264,8 +264,8 @@ def build(res, title=None, software="Sheet2Synth reader"):
 
 def _tie_splits(res):
     """Ids of the tied notes to write apart from their chords. Readers that
-    join ties chord by chord (music21's stripTies, which score.read_chunk
-    uses) join a chord tied whole to the same chord right, but lengthen the
+    join ties chord by chord (music21's stripTies; score.read_chunk joins
+    note to note) join a chord tied whole to the same chord right, but lengthen the
     whole chord when one of its notes is tied to a single note and count a
     note twice when a chord is tied to a different chord. A tie that is not
     chord-to-same-chord is therefore written note to note."""

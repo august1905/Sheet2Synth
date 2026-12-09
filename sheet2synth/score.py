@@ -46,6 +46,82 @@ def _parse(path):
     return converter.parse(path)
 
 
+def _member_ties(n):
+    """(midi, tie type or None) of each note of a music21 note or chord."""
+    mem = list(n.notes) if isinstance(n, chord.Chord) else [n]
+    out = []
+    for x in mem:
+        p = getattr(x, "pitch", None)
+        if p is None:
+            continue
+        t = x.tie if x.tie is not None else (n.tie if len(mem) == 1 else None)
+        out.append((p.midi, t.type if t is not None else None))
+    return out
+
+
+TIE_GAP = 2.0   # quarters a tie may bridge when the voices around it don't add up
+
+
+def staff_events(measures):
+    """Events of one staff's bars with ties joined note to note: a note carrying
+    a tie stop continues the open tie of its own pitch on the staff, in any
+    voice. music21's stripTies flattens the voices and joins by adjacency, so a
+    tied note followed by the same pitch in another voice swallowed it, and the
+    note it was tied to was played again. Regression (The Name of Life, Joe
+    Hisaishi: 25 tied notes of 11 systems re-struck, chunk 1 bar 1 the E-flat
+    and B-flat tied over beat 3).
+    Returns per bar (events, chords, tie_in, tie_out): tie_in holds the
+    (offset, midi) of tie stops with no tie open (tied in from the previous
+    system), tie_out the notes whose tie is still open at the end (tied into
+    the next system); stitch joins the two."""
+    open_ = {}          # midi -> record of the note whose tie is open
+    out, pos = [], 0.0
+    for m in measures:
+        items, chords_ = [], []
+        for k, n in enumerate(m.recurse().notes):
+            off = float(n.getOffsetInHierarchy(m))
+            if isinstance(n, harmony.ChordSymbol):
+                chords_.append((off, n.figure))
+                continue
+            items.append((off, k, n))
+        items.sort(key=lambda x: (x[0], x[1]))   # time order across the voices
+        recs = []
+        for off, k, n in items:
+            ql, grace, at = float(n.quarterLength), n.duration.isGrace, pos + off
+            for midi, tt in _member_ties(n):
+                o = open_.get(midi)
+                if not grace and tt in ("stop", "continue") and o is not None \
+                        and o["at"] < at - 1e-6 and at - (o["at"] + o["ql"]) <= TIE_GAP + 1e-6:
+                    o["ql"] = max(o["at"] + o["ql"], at + ql) - o["at"]
+                    if tt == "stop":
+                        del open_[midi]
+                    continue
+                if o is not None and not grace and at >= o["at"] + 1e-6:
+                    del open_[midi]     # struck again: that tie went nowhere
+                rec = {"off": off, "ql": ql, "midi": midi, "grace": grace, "k": k, "at": at,
+                       "tie_in": not grace and tt in ("stop", "continue"), "tie_out": False}
+                recs.append(rec)
+                if not grace and tt in ("start", "continue"):
+                    open_[midi] = rec
+        out.append((recs, chords_))
+        pos += float(m.highestTime)
+    for rec in open_.values():
+        rec["tie_out"] = True
+    bars = []
+    for recs, chords_ in out:
+        ev, groups = [], {}
+        for r in recs:      # a chord stays one event unless a tie lengthened some of its notes
+            key_ = (r["k"], r["ql"])
+            if key_ not in groups:
+                groups[key_] = (r["off"], r["ql"], [], r["grace"])
+                ev.append(groups[key_])
+            groups[key_][2].append(r["midi"])
+        tin = {(round(r["off"], 3), r["midi"]) for r in recs if r["tie_in"]}
+        tout = {(round(r["off"], 3), r["midi"]) for r in recs if r["tie_out"]}
+        bars.append((ev, chords_, tin, tout))
+    return bars
+
+
 def read_chunk(paths, n_staves):
     """Return dict with measures + attributes, or None."""
     measures, attrs = [], {"fifths": None, "time": None, "clefs_first": [],
@@ -82,31 +158,16 @@ def read_chunk(paths, n_staves):
                     num = 1
                 for m in rb.getSpannedElements():
                     endings[id(m)] = num
-            # a bar's length is read before ties are joined: a note tied into the
-            # next bar doesn't make its bar longer (Skating: a chord tied over
-            # the barline made a 3/4 bar 5 beats)
-            lens = [float(m.highestTime) for m in st.getElementsByClass(stream.Measure)]
-            try:
-                st = st.stripTies(matchByPitch=True)
-            except Exception:
-                pass
+            # a bar's length is its own notes', not the joined ones': a note tied
+            # into the next bar doesn't make its bar longer (Skating: a chord
+            # tied over the barline made a 3/4 bar 5 beats)
+            bars_ = list(st.getElementsByClass(stream.Measure))
             ms = []
-            for mi, m in enumerate(st.getElementsByClass(stream.Measure)):
-                ev, chords_ = [], []
-                for n in m.recurse().notes:
-                    off = float(n.getOffsetInHierarchy(m))
-                    if isinstance(n, harmony.ChordSymbol):
-                        chords_.append((off, n.figure))
-                        continue
-                    ps = [p.midi for p in n.pitches]
-                    if not ps:
-                        continue
-                    grace = n.duration.isGrace
-                    ev.append((off, float(n.quarterLength), ps, grace))
+            for m, (ev, chords_, tin, tout) in zip(bars_, staff_events(bars_)):
                 lb, rb_ = m.leftBarline, m.rightBarline
                 ms.append({
-                    "events": ev, "chords": chords_,
-                    "len": lens[mi] if mi < len(lens) else float(m.highestTime),
+                    "events": ev, "chords": chords_, "tie_in": tin, "tie_out": tout,
+                    "len": float(m.highestTime),
                     "has_content": bool(ev) or bool(list(m.recurse().notesAndRests)),
                     "rep_start": isinstance(lb, bar.Repeat) and lb.direction == "start",
                     "rep_end": isinstance(rb_, bar.Repeat) and rb_.direction == "end",
@@ -287,7 +348,9 @@ def merge_split_bars(measures, ts_len):
                 a = a or {"events": [], "len": 0.0}
                 b = b or {"events": [], "len": 0.0}
                 staves.append(dict(a, events=a["events"] + [(o + off, d, ps, g) for o, d, ps, g in b["events"]],
-                                   len=off + b["len"]))
+                                   len=off + b["len"],
+                                   **{k: set(a.get(k, ())) | {(round(o + off, 3), p) for o, p in b.get(k, ())}
+                                      for k in ("tie_in", "tie_out")}))
             out[-1] = dict(p, staves=staves, len=ts_len, merged=True, rep_end=m["rep_end"],
                            ending=max(p["ending"], m["ending"]),
                            chords=p["chords"] + [(o + off, f) for o, f in m["chords"]])
@@ -310,6 +373,7 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
     if do_repeats:
         all_meas = expand_repeats(all_meas)
     notes, pos, meta = [], 0.0, []
+    last = {}    # (hand, pitch) -> [its latest note, tied into the next system]
     chunk_beats = [0.0] * len(chunks)
     for mi, m in enumerate(all_meas):
         L = m["len"]
@@ -355,11 +419,21 @@ def stitch(chunks, time_sig=None, do_repeats=False, pad_short=True):
                     g = min(0.125, 0.375 / n_gr[g_off])
                     s, d = max(0.0, s - (n_gr[g_off] - k_gr[j]) * g), g
                 conf = m.get("pconf") or {}
+                tin, tout = st.get("tie_in") or (), st.get("tie_out") or ()
                 for p in ps:
+                    key_ = (round(g_off, 3), p)
+                    prev = last.get((hand, p))
+                    if key_ in tin and prev is not None and prev[1] and prev[0]["start"] < s - 1e-6 \
+                            and -0.05 <= s - (prev[0]["start"] + prev[0]["dur"]) <= TIE_GAP / 2 + 1e-6:
+                        # tied over the system break: the note goes on sounding
+                        prev[0]["dur"] = s + max(0.05, d) - prev[0]["start"]
+                        prev[1] = key_ in tout
+                        continue
                     n = {"start": s, "dur": max(0.05, d), "pitch": p, "hand": hand, "measure": mi}
-                    if (round(g_off, 3), p) in conf:   # how sure the sheet reader is of its pitch
-                        n["pconf"] = conf[(round(g_off, 3), p)]
+                    if key_ in conf:   # how sure the sheet reader is of its pitch
+                        n["pconf"] = conf[key_]
                     notes.append(n)
+                    last[(hand, p)] = [n, key_ in tout and not grace]
         meta.append({"start": pos, "len": L, "chords": m["chords"],
                      "chunk": m["chunk"], "nominal": ts_len})
         chunk_beats[m["chunk"]] += L

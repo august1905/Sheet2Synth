@@ -1622,6 +1622,17 @@ class Assembler:
                 if not (0 <= c < w):
                     continue
                 rows = np.nonzero(sub[:, c])[0]
+                if not rows.size:
+                    # two ties meeting at a head often leave a gap right over
+                    # it, which the closing bridged: the arc on either side of
+                    # the gap is where they meet. Regression (The Name of Life,
+                    # Hisaishi: an eighth tied to a quarter tied to a half, a
+                    # 4-pixel gap over the quarter; the eighth was tied to the
+                    # half and the quarter played again)
+                    lc = next((j for j in range(c - 1, max(-1, c - k - 1), -1) if colsum[j]), None)
+                    rc = next((j for j in range(c + 1, min(w, c + k + 1)) if colsum[j]), None)
+                    if lc is not None and rc is not None:
+                        rows = np.concatenate([np.nonzero(sub[:, lc])[0], np.nonzero(sub[:, rc])[0]])
                 if rows.size and abs(y + float(rows.mean()) - h.y) <= 1.2 * il and cusp(c):
                     mid.append(h)
             chain = [hl] + sorted(mid, key=lambda h: h.x) + [hr]

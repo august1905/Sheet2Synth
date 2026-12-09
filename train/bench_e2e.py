@@ -43,10 +43,12 @@ SONGS = {   # name -> finished song folder (read only)
     "skating": os.path.join(ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
     # jazz hand font, meter changing bar by bar (7/8 6/8 3/8 4/8 3/4 4/4), key changes
     "delusion": os.path.join(ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
+    # two voices per staff with ties between them, ties chained over 3 notes and over system breaks
+    "hisaishi": os.path.join(ROOT, "The Name of Life Joe Hisaishi Transcription and Harmonic Analysis"),
 }
 LOCAL_VIDEO = {"cute": os.path.join(ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
 STATS = ("score_notes", "matched_pct", "score_only", "misreads_fixed", "moved_in_bar", "octave_shifts",
-         "audio_only_ignored", "onset_f1_50ms")
+         "audio_only_ignored", "onset_f1_50ms", "ties_merged")
 
 
 def video_of(name, folder):

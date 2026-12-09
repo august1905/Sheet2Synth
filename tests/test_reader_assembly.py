@@ -543,7 +543,7 @@ def test_musicxml_round_trip_and_sheet_check(name, tmp_path):
         assert m["len"] == pytest.approx(float(tm["len"])), f"bar {mi}"
         got = sorted((round(e[0], 4), p) for row in m["staves"] if row for e in row["events"]
                      if not e[3] for p in e[2])
-        # notes tied into (ties[k]) are joined to their first note by stripTies
+        # notes tied into (ties[k]) are joined to their first note by read_chunk
         want = sorted((round(float(n["onset"]), 4), p) for n in tm["notes"] if not n["grace"]
                       for p, tied in zip(n["midis"], n.get("ties") or [False] * len(n["midis"])) if not tied)
         assert got == want, f"bar {mi}"
@@ -781,3 +781,33 @@ def test_a_voice_skipping_time_where_a_time_signature_stands_is_the_wrong_meter(
     bar = _Bar({(7, 8): (9.99, "gap", F(7, 2)), (8, 8): (3.0, "gap", F(4)), (6, 8): (5.36, "", F(3))},
                (None, []))
     assert _settle([bar], (7, 8), [(7, 8), (6, 8), (8, 8)]) == [(6, 8)]
+
+
+def test_two_ties_meeting_over_a_head_with_a_gap_tie_through_it(tmp_path):
+    """Regression (The Name of Life, Joe Hisaishi: an eighth tied to a quarter
+    tied to a half, the two arcs meeting over the quarter with a 4-pixel gap
+    right at its centre): the eighth was tied straight to the half and the
+    quarter played again. The gap over a same-pitch head is where two ties meet."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "r/8 E5/8~ E5/4~ E5/2"), (2, "C3/1")]}]})
+    d = toy.engrave(spec)
+    _, _, a = assemble.assemble(d)
+    il = a.il
+    hs = sorted((h for h in a.heads if h.staff == 0), key=lambda h: h.x)   # the three E5s
+    assert len(hs) == 3
+    tie = np.zeros_like(d.masks["tie"])
+    canvas = np.zeros(tie.shape, np.uint8)
+    y = hs[1].y - 0.8 * il
+
+    def arc(x0, x1):
+        pts = [(x0 + (x1 - x0) * u / 12, y - 0.5 * il * np.sin(np.pi * u / 12)) for u in range(13)]
+        cv2.polylines(canvas, [np.round(np.array(pts)).astype(np.int32)], False, 1, 3)
+    arc(hs[0].x + 0.3 * il, hs[1].x - 3)
+    arc(hs[1].x + 3, hs[2].x - 0.3 * il)
+    canvas[:, int(round(hs[1].x)) - 2:int(round(hs[1].x)) + 2] = 0     # the gap over the quarter
+    tie[canvas > 0] = 1
+    res, _, _ = assemble.assemble(_engrave_with(spec, tie=tie))
+    xml = str(tmp_path / "chain.musicxml")
+    musicxml.write(res, xml)
+    top0 = score.read_chunk([xml], 2)["measures"][0]["staves"][0]["events"]
+    assert [e for e in top0 if 76 in e[2]] == [(0.5, 3.5, [76], False)]
