@@ -8,6 +8,21 @@ from .. import library as libmod
 from .api import Api
 from .server import FileServer
 
+# The taskbar groups the window with a shortcut that carries the same id;
+# without one Windows files it under pythonw.exe.
+APP_ID = "Sheet2Synth.Desktop"
+ICON = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "assets", "sheet2synth.ico")
+
+
+def _claim_taskbar_id():
+    """Must run before the first window is made."""
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (AttributeError, OSError):
+        pass   # not Windows
+
 
 def _storage_dir():
     return os.path.join(os.path.dirname(libmod.default_index_path()), "webview")
@@ -16,6 +31,7 @@ def _storage_dir():
 def run(debug: bool = False):
     import webview   # ImportError -> caller falls back to Tk
 
+    _claim_taskbar_id()
     # only the bare title bar (not its buttons) drags the window
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
     lib = libmod.Library().startup()
@@ -44,7 +60,7 @@ def run(debug: bool = False):
     window.events.loaded += on_loaded
     try:
         webview.start(gui="edgechromium", debug=debug, private_mode=False,
-                      storage_path=_storage_dir())
+                      storage_path=_storage_dir(), icon=ICON)
     finally:
         if not api.shutdown():   # stop a running conversion (and its Audiveris) first
             print("A conversion was still stopping when the app closed.")
