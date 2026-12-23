@@ -498,16 +498,18 @@ def _check_conf_stitch(good, read, args, odir, time_sig, read_ts, engine, log, p
     return score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
 
 
-def _transcription(work, apath, log, prog, check):
-    """The recording's notes: work/transcription.npz, else transcribed (and saved there)."""
+def _transcription(work, apath, log, prog, check, listener=None):
+    """The recording's notes: work/transcription.npz if this listener made it,
+    else transcribed (and saved there)."""
     from . import audio
     cache = os.path.join(work, "transcription.npz")
     prog("transcribe", 0.0)
-    if os.path.exists(cache):
+    if os.path.exists(cache) and audio.cached_listener(cache) == audio.listener_tag(listener):
         tr = audio.load_cached(cache)
         log(f"transcription: cached ({len(tr['notes'])} notes)")
     else:
-        tr = audio.transcribe(apath, log, progress=lambda f: prog("transcribe", f), check=check)
+        tr = audio.transcribe(apath, log, progress=lambda f: prog("transcribe", f),
+                              check=check, listener=listener)
         audio.save(tr, cache)
     return tr
 
@@ -525,7 +527,7 @@ def _hear_readings(r, args, work, apath, log, prog, check, video=True):
         return r
     good, read = r["good"], r["read"]
     try:
-        tr = _transcription(work, apath, log, prog, check)
+        tr = _transcription(work, apath, log, prog, check, getattr(args, "listener", None))
         if not tr["notes"]:
             return r
         kw = {"timing": getattr(args, "timing", "sheet"), "time_sig": r["time_sig"]}
@@ -670,6 +672,7 @@ def _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, an
     sn = {"schema": 1, "title": title, "source": args.source, "bpm": bpm,
           "key_fifths": fifths, "time": list(time_sig) if time_sig else None,
           "split": args.split, "timing": getattr(args, "timing", "sheet"), "notes": notes,
+          "listener": getattr(args, "listener", None), "learn": getattr(args, "learn", None),
           "measures": [{"start": m["start"], "len": m["len"], "chunk": m["chunk"],
                         "nominal": m.get("nominal")} for m in meta],
           "anchors": anchors, "source_kind": kind}
@@ -939,15 +942,20 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
     res = tr = None
     if mode and apath:
         try:
-            tr = _transcription(work, apath, log, prog, check)
+            tr = _transcription(work, apath, log, prog, check, sn.get("listener"))
             audio.write_midi(tr, os.path.join(work, "transcription.mid"))
             prog("align", 0.0)
-            kw = {"timing": sn.get("timing") or "sheet", "time_sig": time_sig,
-                  "progress": lambda f: prog("align", f)}
-            if sn.get("anchors"):
-                res = align.align(notes, meta, tr, sn.get("anchors"), sn.get("split", 60), log, check, **kw)
-            else:  # a sheet file: no display times to anchor on
-                res = _align_free(notes, meta, tr, sn.get("split", 60), log, check, **kw)
+
+            def run_align(t, f0=0.0, f1=0.35):
+                kw = {"timing": sn.get("timing") or "sheet", "time_sig": time_sig,
+                      "progress": lambda f: prog("align", f0 + (f1 - f0) * f)}
+                if sn.get("anchors"):
+                    return align.align(notes, meta, t, sn.get("anchors"), sn.get("split", 60), log, check, **kw)
+                # a sheet file: no display times to anchor on
+                return _align_free(notes, meta, t, sn.get("split", 60), log, check, **kw)
+            res = run_align(tr)
+            if res is not None:
+                res, tr = _second_listen(work, sn, apath, tr, res, run_align, log, prog, check)
         except (Cancelled, KeyboardInterrupt):
             raise
         except Exception as e:
@@ -1025,6 +1033,67 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
     prog("done", 1.0, final=True)
     log(f"done: {mid}")
     return song
+
+
+LEARN_MODES = ("auto", "on", "off")
+LEARN_BELOW = 92.0   # auto without a GPU: learn when the first listen matched less of the sheet (%)
+
+
+def _learn_mode(sn):
+    m = (sn.get("learn") or os.environ.get("S2S_LEARN") or "auto").strip().lower()
+    return m if m in LEARN_MODES else "auto"
+
+
+def _second_listen(work, sn, apath, tr, res, run_align, log, prog, check):
+    """Learn the recording's own sound, listen again, align again (see
+    listener/adapt.py). The first alignment's notes - every sheet note, timed
+    by the recording - teach the listener this organ registration or synth
+    patch. "auto": always with a GPU (a few minutes), on a CPU only when the
+    first listen heard the sheet poorly or the instrument doubles its notes.
+    Returns (alignment, transcription): the second ones, or the first."""
+    from . import audio
+    mode = _learn_mode(sn)
+    if mode == "off":
+        return res, tr
+    try:
+        import torch
+        cuda = torch.cuda.is_available()
+    except Exception:  # noqa: BLE001
+        return res, tr
+    st = res.get("stats") or {}
+    if mode == "auto" and not cuda and st.get("matched_pct", 100.0) >= LEARN_BELOW \
+            and not st.get("timbre_doubling"):
+        return res, tr
+    from .listener import adapt as A
+    part, steps, crop = A.default_plan("cuda" if cuda else "cpu")
+    tag = f"{audio.listener_tag(sn.get('listener'))}+learned:{part}{steps}" + (f"c{crop:g}" if crop else "")
+    cache = os.path.join(work, "transcription_learned.npz")
+    try:
+        if os.path.exists(cache) and audio.cached_listener(cache) == tag:
+            tr2 = audio.load_cached(cache)
+            log(f"second listen: cached ({len(tr2['notes'])} notes)")
+        else:
+            from . import listener as L
+            name = audio.resolve_listener(sn.get("listener"))
+            model = "bytedance" if name == "bytedance" else L.resolve(name)
+            tr2, _ = A.learn(audio.load(apath), res, model, log=log, check=check,
+                             progress=lambda f: prog("align", 0.35 + 0.55 * f, "learning the recording's sound"))
+            if tr2 is None:
+                return res, tr
+            tr2["listener"] = tag
+            audio.save(tr2, cache)
+        res2 = run_align(tr2, 0.9, 1.0)
+    except (Cancelled, KeyboardInterrupt):
+        raise
+    except Exception as e:  # noqa: BLE001 - the first listen stands
+        log(f"second listen skipped ({type(e).__name__}: {e})")
+        return res, tr
+    if res2 is None:
+        return res, tr
+    res2["stats"]["first_listen_matched_pct"] = st.get("matched_pct")
+    res2["stats"]["second_listen"] = tag
+    log(f"second listen: {st.get('matched_pct')}% -> {res2['stats']['matched_pct']}% of the sheet heard")
+    return res2, tr2
 
 
 def _pace_anchors(res, meta):
@@ -1150,6 +1219,14 @@ def build_parser():
                     help="sheet reader: audiveris, reader (built in) or both (the reader, with "
                          "Audiveris reading again the bars that don't add up); default: "
                          "$S2S_OMR_ENGINE, else " + omr.DEFAULT_ENGINE)
+    ap.add_argument("--listener", default=None,
+                    help="note listener: ours (sheet2synth/listener/models/listener.pt), bytedance or a "
+                         "listener checkpoint; default: $S2S_LISTENER, else ours (bytedance if its weights "
+                         "are missing)")
+    ap.add_argument("--learn", choices=LEARN_MODES, default=None,
+                    help="second listen: learn the recording's own sound from the first alignment and "
+                         "listen again (organs, synths, electric pianos). auto (default; $S2S_LEARN): "
+                         "always with a CUDA GPU, on a CPU when the first listen heard the sheet poorly")
     ap.add_argument("--timing", choices=("sheet", "performance"), default="sheet",
                     help="sheet (default): every note at its written rhythm, on the recording's tempo; "
                          "performance: each heard note when it was played")

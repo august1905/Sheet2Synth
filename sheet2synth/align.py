@@ -389,17 +389,32 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
     check()
     e = warp(sb)
 
-    # 4. OMR-missed 8va / 8vb: >= 4 consecutive notes of one hand, none heard
-    # at the written pitch, all heard exactly 1-2 octaves away
+    # 3a. the instrument's own doubling: organ stops (16', 4', 2', 5 1/3',
+    # 2 2/3'), octave-layered synth patches and bright tones make the listener
+    # hear a second note an octave or a fifth from the key played. Where that
+    # happens with a good share of the matched notes, a heard note at such a
+    # distance from a sheet note, at its moment, is that key's sound: it
+    # explains no sheet note (no slipped note), and in such a song a note
+    # heard only at that distance is the doubling of a written note whose own
+    # pitch the listener missed - never an 8va run or a misread.
     used = set(m.values())
+    echo, echo_d = _echoes(m, sb, sp, on, ap, used, e)
+    used |= echo
+
+    # 4. OMR-missed 8va / 8vb: >= 4 consecutive notes of one hand, none heard
+    # at the written pitch, all heard exactly 1-2 octaves away (and the written
+    # pitch silent there)
+    rolls = tr.get("rolls")
     shift, octs = {}, []
     for s in (12, -12, 24, -24):
+        if s in echo_d:
+            continue
         cand = {}
         for k in range(len(notes)):
             if k in m or k in shift:
                 continue
             ok = [int(l) for l in np.where((ap == sp[k] + s) & (np.abs(on - e[k]) <= 0.12))[0]
-                  if l not in used]
+                  if l not in used and not _sounding(rolls, int(sp[k]), float(on[l]))]
             if ok:
                 cand[k] = min(ok, key=lambda l: abs(on[l] - e[k]))
         for h in ("R", "L"):
@@ -475,10 +490,10 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
         t = float(np.median(mt)) if mt else float(e[k])
         win = 0.06 if mt else 0.1
         for d in (1, -1, 2, -2, 12, -12):
-            if sp[k] + d in at_beat[b]:  # that pitch belongs to another sheet note
+            if sp[k] + d in at_beat[b] or d in echo_d:  # another sheet note's pitch / the timbre's doubling
                 continue
             for l in np.where((ap == sp[k] + d) & (np.abs(on - t) <= win))[0]:
-                if int(l) not in used:
+                if int(l) not in used and not _sounding(rolls, int(sp[k]), float(on[l])):
                     cost = abs(on[l] - t) + (0.01 * abs(d) if abs(d) < 12 else 0.03)
                     cands.append((cost, k, int(l), d))
     fix, rep_fix, kept, rep_kept = {}, [], set(), []
@@ -667,6 +682,7 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
              "matched_pct": round(100.0 * len(m) / len(notes), 1),
              "octave_shifts": len(octs), "octave_shifted_notes": len(shift),
              "misreads_fixed": len(fix), "misreads_refused": len(kept), "moved_in_bar": len(in_bar),
+             "timbre_doubling": echo_d, "doubling_notes_ignored": len(echo),
              "ties_merged": len(tied),
              "split_chord_pct": round(100.0 * spread / max(1, n_chord), 1),
              "score_only": len(notes) - len(m), "score_only_by_chord": how["chord"],
@@ -1367,6 +1383,59 @@ def _where(meta, b):
         return {"measure": 0, "beat": round(float(b - starts[0]), 3)}
     mi = int(np.clip(np.searchsorted(starts, b + 1e-6) - 1, 0, len(meta) - 1))
     return {"measure": mi + 1, "beat": round(float(b - starts[mi]) + 1, 3)}
+
+
+ECHO_D = (-12, 12, 24, -24, 7, 19)   # 16', 4', 2', 32', 5 1/3', 2 2/3' (and octave-stacked synths)
+ECHO_RATE = 0.15    # share of matched notes with a twin at that distance before it counts as the timbre
+
+
+def _echoes(m, sb, sp, on, ap, used, e, win=0.04, win_unheard=0.12):
+    """Heard notes that are the instrument's own octave/fifth doubling of a
+    sheet note (at its matched time, or near its expected time e[k] when its
+    own pitch wasn't heard) -> (set of transcription indices, [distances that double])."""
+    if len(m) < 20:
+        return set(), []
+    sheet_at = {}
+    for k in range(len(sb)):
+        sheet_at.setdefault(round(float(sb[k]), 4), set()).add(int(sp[k]))
+    by_p = {}
+    for l in np.argsort(on, kind="stable"):
+        by_p.setdefault(int(ap[l]), []).append(int(l))
+    times = {p: on[ls] for p, ls in by_p.items()}
+
+    def twins(p, t, w):
+        if p not in by_p:
+            return []
+        ts = times[p]
+        i0, i1 = np.searchsorted(ts, t - w), np.searchsorted(ts, t + w, side="right")
+        return by_p[p][i0:i1]
+
+    doubled = []
+    for d in ECHO_D:
+        n = sum(1 for k, l in m.items()
+                if int(sp[k]) + d not in sheet_at[round(float(sb[k]), 4)] and twins(int(ap[l]) + d, on[l], win))
+        if n >= ECHO_RATE * len(m):
+            doubled.append(d)
+    echo = set()
+    for k in range(len(sb)):
+        t, w = (on[m[k]], win) if k in m else (e[k], win_unheard)
+        for d in doubled:
+            if int(sp[k]) + d not in sheet_at[round(float(sb[k]), 4)]:   # a written note there is its own
+                echo.update(x for x in twins(int(sp[k]) + d, t, w) if x not in used)
+    return echo, doubled
+
+
+def _sounding(rolls, p, t, win=0.15, fps=100, th=0.3):
+    """Does the listener hear pitch p sounding within [t - 30 ms, t + win]?
+    Organs with a 16' stop, octave-doubled synths and bright patches make the
+    listener hear a note an octave (or a fifth) away from the key played as
+    well as - or louder than - the key itself; a sheet note whose own pitch
+    is sounding there is not a misread, whatever else is heard."""
+    if not rolls or "frame" not in rolls or not 21 <= p <= 108:
+        return False
+    R = rolls["frame"]
+    a, b = max(0, int((t - 0.03) * fps)), min(len(R), int((t + win) * fps) + 1)
+    return b > a and float(R[a:b, p - 21].max()) >= th
 
 
 def _onset_peak(rolls, p, t, placed, win, fps=100, th=0.05):
