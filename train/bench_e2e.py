@@ -31,7 +31,10 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-QA = os.path.join(ROOT, "_dev", "qa2", "runs")
+# where the finished song folders are (a git worktree has none: point it at
+# the main checkout with $S2S_SONGS_ROOT)
+SONGS_ROOT = os.environ.get("S2S_SONGS_ROOT") or ROOT
+QA = os.path.join(SONGS_ROOT, "_dev", "qa2", "runs")
 SONGS = {   # name -> finished song folder (read only)
     "gymnopedie": os.path.join(QA, "Erik Satie, Gymnopédie No. 1"),
     "anomalie": os.path.join(QA, "anomalie"),
@@ -40,11 +43,17 @@ SONGS = {   # name -> finished song folder (read only)
     "hugo": os.path.join(QA, "hugo_nocturne"),
     "season": os.path.join(QA, "season the music\U0001f9c2"),
     "sunny": os.path.join(QA, "sunny"),
-    "skating": os.path.join(ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
+    "skating": os.path.join(SONGS_ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
     # jazz hand font, meter changing bar by bar (7/8 6/8 3/8 4/8 3/4 4/4), key changes
-    "delusion": os.path.join(ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
+    "delusion": os.path.join(SONGS_ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
+    # two voices per staff with ties between them, ties chained over 3 notes and over system breaks
+    "hisaishi": os.path.join(SONGS_ROOT, "The Name of Life Joe Hisaishi Transcription and Harmonic Analysis"),
 }
-LOCAL_VIDEO = {"cute": os.path.join(ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
+# keyboard (not piano) videos the user picked, converted once with the app into ~/s2s_data (--songs dna,...):
+# a Rhodes/keys transcription, a keys medley, an organ solo and a synth solo
+KEYS_ROOT = os.path.join(os.path.expanduser("~"), "s2s_data", "reader", "keys_songs")
+KEYS_SONGS = {n: os.path.join(KEYS_ROOT, n) for n in ("dna", "guitarcenter", "organ_solo", "synth_solo")}
+LOCAL_VIDEO = {"cute": os.path.join(SONGS_ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
 STATS = ("score_notes", "matched_pct", "score_only", "misreads_fixed", "moved_in_bar", "octave_shifts",
          "audio_only_ignored", "onset_f1_50ms")
 
@@ -54,7 +63,7 @@ def video_of(name, folder):
     return v if os.path.exists(v) else LOCAL_VIDEO.get(name)
 
 
-def run_one(name, folder, engine, out_root, py):
+def run_one(name, folder, engine, out_root, py, listener=None):
     out = os.path.join(out_root, engine, name)
     shutil.rmtree(out, ignore_errors=True)
     work = os.path.join(out, "work")
@@ -65,7 +74,7 @@ def run_one(name, folder, engine, out_root, py):
             shutil.copy2(p, work)
     src = video_of(name, folder)
     cmd = [py, "-u", "-X", "utf8", "-m", "sheet2synth", src, "-o", out, "--engine", engine,
-           "--title", name, "--no-guitar"]
+           "--title", name, "--no-guitar"] + (["--listener", listener] if listener else [])
     env = dict(os.environ, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
     t0 = time.time()
     lines = []
@@ -126,7 +135,12 @@ def main():
     ap.add_argument("--songs", default=",".join(SONGS))
     ap.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "s2s_data", "reader", "e2e"))
     ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--listener", default="",
+                    help="bytedance, ours or a listener checkpoint; results go to <out>-listener-<name> "
+                         "so the default listener's results stay")
     a = ap.parse_args()
+    if a.listener:
+        a.out = a.out.rstrip("\\/") + "-listener-" + re.sub(r"[^\w.-]+", "_", os.path.basename(a.listener))
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     os.makedirs(a.out, exist_ok=True)
     path = os.path.join(a.out, "summary.json")
@@ -136,13 +150,13 @@ def main():
     except (OSError, ValueError):
         recs = []
     for name in a.songs.split(","):
-        folder = SONGS[name]
+        folder = SONGS.get(name) or KEYS_SONGS[name]
         if not video_of(name, folder):
             print(f"{name}: no video, skipped")
             continue
         for engine in a.engines.split(","):
             print(f"{datetime.datetime.now():%H:%M:%S} {name} / {engine} ...", flush=True)
-            rec = run_one(name, folder, engine, a.out, a.python)
+            rec = run_one(name, folder, engine, a.out, a.python, a.listener or None)
             rec["when"] = f"{datetime.datetime.now():%Y-%m-%d %H:%M}"
             recs = [r for r in recs if (r["song"], r["engine"]) != (name, engine)] + [rec]
             with open(path, "w", encoding="utf-8") as f:

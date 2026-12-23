@@ -73,9 +73,48 @@ def _checkpoint(log):
     return CKPT
 
 
-def transcribe(audio_path, log=print, progress=None, check=None, batch=2):
+# "ours": Sheet2Synth's listener (sheet2synth/listener/models/listener.pt, fine-tuned from ByteDance's
+# weights on MAESTRO and rendered keyboards: better on electric pianos, synths and organs, as good on
+# real pianos; trained on CC BY-NC-SA data, so non-commercial). "bytedance": ByteDance's published model.
+DEFAULT_LISTENER = "ours"
+OURS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "listener", "models", "listener.pt")
+
+
+def resolve_listener(listener=None):
+    """The listener to use: the one asked for, else $S2S_LISTENER, else DEFAULT_LISTENER;
+    "ours" falls back to "bytedance" when its weights aren't there."""
+    name = (listener or os.environ.get("S2S_LISTENER") or DEFAULT_LISTENER).strip()
+    return "bytedance" if name == "ours" and not os.path.exists(OURS) else name
+
+
+def listener_tag(listener=None):
+    """Names the listener and its weights, so a cached transcription from another one is redone."""
+    name = resolve_listener(listener)
+    if name == "bytedance":
+        return "bytedance"
+    from . import listener as L
+    return L.tag(L.resolve(name))
+
+
+def cached_listener(path):
+    """The listener_tag a cached transcription was made with (None if unreadable)."""
+    try:
+        with np.load(path) as d:
+            return str(d["listener"]) if "listener" in d else "bytedance"
+    except Exception:  # noqa: BLE001 - a damaged cache is just redone
+        return None
+
+
+def transcribe(audio_path, log=print, progress=None, check=None, batch=2, listener=None):
     """Returns {"notes": [(onset, offset, pitch, vel)], "pedal": [(on, off)],
-    "rolls": {"onset", "frame", "velocity"} (frames x 88, 100 fps)}."""
+    "rolls": {"onset", "frame", "velocity"} (frames x 88, 100 fps), "listener": tag}."""
+    name = resolve_listener(listener)
+    if name != "bytedance":
+        from . import listener as L
+        log(f"listener: {name}")
+        tr = L.transcribe(audio_path, log, progress, check, model=L.resolve(name), batch=batch)
+        tr["listener"] = listener_tag(name)
+        return tr
     import torch
     from piano_transcription_inference import PianoTranscription
     from piano_transcription_inference.utilities import RegressionPostProcessor
@@ -112,7 +151,7 @@ def transcribe(audio_path, log=print, progress=None, check=None, batch=2):
                                          ("velocity", "velocity_output")) if src in od}
     prog(1.0)
     log(f"transcribed: {len(notes)} notes, {len(pedal)} pedal presses")
-    return {"notes": notes, "pedal": pedal, "rolls": rolls}
+    return {"notes": notes, "pedal": pedal, "rolls": rolls, "listener": "bytedance"}
 
 
 # ---------------------------------------------------------------- cache
@@ -122,6 +161,7 @@ def save(tr, path):
     np.savez_compressed(
         path, notes=np.array(tr["notes"], np.float64).reshape(-1, 4),
         pedal=np.array(tr["pedal"], np.float64).reshape(-1, 2),
+        listener=np.array(tr.get("listener", "bytedance")),
         **{k: np.round(np.clip(v, 0, 1) * 255).astype(np.uint8) for k, v in r.items()})
 
 
