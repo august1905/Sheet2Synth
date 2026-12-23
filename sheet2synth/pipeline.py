@@ -291,6 +291,7 @@ def run(args, log=print, progress=None, cancel=None):
     _thumb(vpath, chunks, os.path.join(work, "thumb.jpg"))
 
     r = _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check)
+    r = _hear_readings(r, args, work, apath, log, prog, check, video=True)
     good, notes, meta, beats = r["good"], r["notes"], r["meta"], r["beats"]
     fifths, time_sig, clefs = r["fifths"], r["time_sig"], r["clefs"]
     if args.bpm:
@@ -300,15 +301,24 @@ def run(args, log=print, progress=None, cancel=None):
                         for sg in segments)
         bpm = (score.estimate_bpm_scroll(segments, sum(beats)) if scrolling else None) \
             or score.estimate_bpm(good, beats)
-    anchors = sorted({(round(meta[mi]["start"], 4), round(float(good[m["chunk"]]["t"]), 3))
-                      for mi, m in enumerate(meta)
-                      if mi == 0 or meta[mi - 1]["chunk"] != m["chunk"]})
+    anchors = _anchors(good, meta)
     info = {"bpm": bpm, "key_fifths": fifths, "time": time_sig, "measures": len(meta),
             "notes": len(notes), "systems": len(chunks), "failed_systems": r["bad"]}
     return _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, anchors,
                    lambda p: score.write_musicxml(good, p, args.staves, fifths, time_sig, clefs,
                                                   args.expand_repeats),
-                   apath, info, log, prog, check, t_start)
+                   apath, info, log, prog, check, t_start, extra=_heard_extra(r))
+
+
+def _anchors(good, meta):
+    """(beat, display time) of each system's first bar: the video's own timing."""
+    return sorted({(round(meta[mi]["start"], 4), round(float(good[m["chunk"]]["t"]), 3))
+                   for mi, m in enumerate(meta)
+                   if mi == 0 or meta[mi - 1]["chunk"] != m["chunk"]})
+
+
+def _heard_extra(r):
+    return {"readings_heard": r["heard"]} if r.get("heard") is not None else {}
 
 
 def _omr_and_stitch(chunks, layout, args, work, cdir, log, prog, check):
@@ -470,15 +480,89 @@ def _check_and_stitch(chunks, read, args, odir, cdir, fifths, time_sig, clefs, e
         if time_sig:
             log(f"time signature not read: {time_sig[0]}/{time_sig[1]} from the bar lengths "
                 "(use --time to set it)")
+    notes, meta, beats = _check_conf_stitch(good, read, args, odir, time_sig, read_ts, engine, log,
+                                            prog, check)
+    bpm_read = next((c["data"]["bpm"] for c in good if c["data"].get("bpm")), None)
+    return {"good": good, "bad": bad, "notes": notes, "meta": meta, "beats": beats,
+            "fifths": fifths, "time_sig": time_sig, "clefs": clefs, "bpm_read": bpm_read,
+            "read": read, "odir": odir, "engine": engine, "read_ts": read_ts}
+
+
+def _check_conf_stitch(good, read, args, odir, time_sig, read_ts, engine, log, prog, check):
+    """The sheet check, the reader's pitch confidence, the stitch."""
     if time_sig:
         check_bars(good, read, time_sig, odir, args.staves, log, check,
                    lambda f, detail: prog("omr", 0.9 + 0.1 * f, detail), engine=engine)
     if engine != "audiveris":
         attach_confidence(good, read)
-    notes, meta, beats = score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
-    bpm_read = next((c["data"]["bpm"] for c in good if c["data"].get("bpm")), None)
-    return {"good": good, "bad": bad, "notes": notes, "meta": meta, "beats": beats,
-            "fifths": fifths, "time_sig": time_sig, "clefs": clefs, "bpm_read": bpm_read}
+    return score.stitch(good, time_sig, args.expand_repeats, pad_short=read_ts)
+
+
+def _transcription(work, apath, log, prog, check):
+    """The recording's notes: work/transcription.npz, else transcribed (and saved there)."""
+    from . import audio
+    cache = os.path.join(work, "transcription.npz")
+    prog("transcribe", 0.0)
+    if os.path.exists(cache):
+        tr = audio.load_cached(cache)
+        log(f"transcription: cached ({len(tr['notes'])} notes)")
+    else:
+        tr = audio.transcribe(apath, log, progress=lambda f: prog("transcribe", f), check=check)
+        audio.save(tr, cache)
+    return tr
+
+
+def _hear_readings(r, args, work, apath, log, prog, check, video=True):
+    """Bars the homemade reader was unsure of, that don't add up or that the
+    recording plays elsewhere than written, read the way the recording
+    plays them, among the other readings the reader wrote (see readings.py):
+    a first alignment of the reader's choices, the readings scored against
+    the recording, the chosen ones spliced in and the systems checked and
+    stitched again. Returns r updated (r["heard"]: bars read again), or r as
+    it was (no reader, no recording, --no-align, nothing clearly better)."""
+    from . import align, readings
+    if r.get("engine") not in ("reader", "both") or not apath or args.no_align or not r["meta"]:
+        return r
+    good, read = r["good"], r["read"]
+    try:
+        tr = _transcription(work, apath, log, prog, check)
+        if not tr["notes"]:
+            return r
+        kw = {"timing": getattr(args, "timing", "sheet"), "time_sig": r["time_sig"]}
+        quiet = []
+        if video:
+            res = align.align(r["notes"], r["meta"], tr, _anchors(good, r["meta"]), args.split,
+                              quiet.append, check, **kw)
+        else:
+            res = _align_free(r["notes"], r["meta"], tr, args.split, quiet.append, check, **kw)
+        chosen, evals = readings.choose(good, read, r["meta"], res, tr, log,
+                                        out_json=os.path.join(r["odir"], "readings.json"))
+    except (Cancelled, KeyboardInterrupt):
+        raise
+    except Exception as e:  # noqa: BLE001  (the reader's choices stand)
+        log(f"recording: other readings not checked ({type(e).__name__}: {e})")
+        return r
+    n = readings.apply(good, read, chosen) if chosen else 0
+
+    doubtful = sum(1 for e in evals if e["why"])
+
+    def said(k):
+        log(f"recording: {k} of {doubtful} doubtful bar(s) read the way the recording plays them; "
+            f"{sum(c.get('n_bad', 0) for c in good)} bar(s) don't add up")
+    if not n:
+        said(0)
+        return dict(r, heard=0)
+    # every system as read (the sheet check starts from the readings, as the first time)
+    for ci, c in enumerate(good):
+        if ci in chosen or c.get("omr_fixed"):
+            data = _read(c, read, args.staves)
+            if data:
+                c["data"] = data
+                c.pop("omr_fixed", None)
+    notes, meta, beats = _check_conf_stitch(good, read, args, r["odir"], r["time_sig"], r["read_ts"],
+                                            r["engine"], log, prog, check)
+    said(n)
+    return dict(r, notes=notes, meta=meta, beats=beats, heard=n)
 
 
 def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, progress=None,
@@ -514,9 +598,15 @@ def check_bars(good, read, time_sig, odir, n_staves, log=print, check=None, prog
         return omr.run(images, out, log=lambda *a: None, check=check, scale=scale, switches=switches,
                        batch=10, progress=done)
 
+    bad = {}
     fixed = omrfix.improve(items, lengths, odir, run_omr, log, check, protect, progress,
-                           variants=() if engine == "reader" else omrfix.VARIANTS)
+                           variants=() if engine == "reader" else omrfix.VARIANTS, bad=bad)
     for c in good:
+        # bars that don't add up, by their place in the reading (where the check
+        # joined bars, the reading's bars are not the check's: only counted)
+        b, renumbered = bad.get(c["path"], ((), False))
+        c["n_bad"], c["same_bars"] = len(b), not renumbered
+        c["bad_bars"] = set() if renumbered else set(b)
         if c["path"] in fixed:
             data = _read(c, {c["path"]: [fixed[c["path"]]]}, n_staves)
             if data:
@@ -662,12 +752,13 @@ def _run_pages(args, kind, files, out, work, cdir, apath, extra, log, prog, chec
     log(f"pages: {n_pages}, systems: {len(chunks)}")
 
     r = _omr_and_stitch(chunks, None, args, work, cdir, log, prog, check)
+    r = _hear_readings(r, args, work, apath, log, prog, check, video=False)
     good, notes, meta = r["good"], r["notes"], r["meta"]
     fifths, time_sig, clefs = r["fifths"], r["time_sig"], r["clefs"]
     bpm, how = _sheet_bpm(args.bpm, r["bpm_read"])
     log(f"tempo: {bpm} bpm ({how})")
     title = args.title or os.path.splitext(os.path.basename(files[0]))[0]
-    extra = dict(extra, pages=n_pages)
+    extra = dict(extra, pages=n_pages, **_heard_extra(r))
     info = {"bpm": bpm, "key_fifths": fifths, "time": time_sig, "measures": len(meta),
             "notes": len(notes), "systems": len(chunks), "failed_systems": r["bad"]}
     return _finish(args, out, work, title, kind, notes, meta, fifths, time_sig, bpm, [],
@@ -848,15 +939,7 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
     res = tr = None
     if mode and apath:
         try:
-            cache = os.path.join(work, "transcription.npz")
-            prog("transcribe", 0.0)
-            if os.path.exists(cache):
-                tr = audio.load_cached(cache)
-                log(f"transcription: cached ({len(tr['notes'])} notes)")
-            else:
-                tr = audio.transcribe(apath, log, progress=lambda f: prog("transcribe", f),
-                                      check=check)
-                audio.save(tr, cache)
+            tr = _transcription(work, apath, log, prog, check)
             audio.write_midi(tr, os.path.join(work, "transcription.mid"))
             prog("align", 0.0)
             kw = {"timing": sn.get("timing") or "sheet", "time_sig": time_sig,
@@ -890,6 +973,8 @@ def _align_and_write(out, sn, apath, mode, log, prog, check, created, info, t_st
         stats = dict(res["stats"], onset_f1_50ms=f["f1"],
                      median_abs_err_ms=f["median_abs_err_ms"], p95_abs_err_ms=f["p95_abs_err_ms"],
                      max_placement_err_ms=round(err * 1000, 3))
+        if sn.get("readings_heard") is not None:   # bars the recording had read another way
+            stats["readings_heard"] = sn["readings_heard"]
         with open(os.path.join(work, "align_report.json"), "w") as fh:
             json.dump({"stats": stats, **res["report"]}, fh, indent=1)
         tempos = np.array(grid["tempos"], float)

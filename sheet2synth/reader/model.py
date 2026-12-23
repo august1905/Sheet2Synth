@@ -155,6 +155,11 @@ class Measure:
     cost: float = 0.0
     conf: float = 1.0
     alternatives: list = field(default_factory=list)
+    # the next readings (rhythm.Solution) that SOUND different from the
+    # chosen one, best first, and the solver input they apply to
+    # ((sev, groups)): the recording may pick one (assemble.reading_result)
+    readings: list = field(default_factory=list)
+    solver_input: tuple | None = None
     status: str = ""
     divisions_needed: int = 1
 

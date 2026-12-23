@@ -387,6 +387,19 @@ def test_engine_reader_sheet_check_does_not_read_again(tmp_path):
     assert logs == ["sheet check: 1 bar(s) in 1 system(s) don't add up; left to the recording's timing"]
 
 
+def test_sheet_check_reports_the_bars_that_dont_add_up_by_their_place(tmp_path):
+    """For the recording's choice among the reader's readings (readings.py):
+    the bars still wrong, by their place in the reading, and whether the
+    check renumbered them (joined bars: then they are not the reading's)."""
+    mxl = str(tmp_path / "chunk_0001.musicxml")
+    omrfix.save(_score(GOOD_BAR, LONG_BAR, beats=4), mxl)
+    _reader_report(str(tmp_path / "chunk_0001.reader.json"), [(50.0, 400.0), (400.0, 800.0)])
+    bad = {}
+    omrfix.improve([("c1.png", mxl)], {"c1.png": 4.0}, str(tmp_path / "omr"), None,
+                   log=lambda *a: None, variants=(), bad=bad)
+    assert bad == {"c1.png": ([1], False)}
+
+
 def test_engine_both_takes_a_bar_that_doesnt_add_up_from_audiveris(tmp_path):
     """The reader's reading comes first; Audiveris reads the system again and
     the bar that doesn't add up is taken from its reading, by bar position."""

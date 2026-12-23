@@ -114,27 +114,42 @@ def read_array(gray, model, state=None, log=None):
     return res, st, tm
 
 
-def report(res, timing=None, source=None):
-    """The .reader.json content of a solved system."""
+def _notes(m):
+    """The notes of a solved measure, as the .reader.json lists them ("tie":
+    "stop" on a note that continues a tie: it is not struck again)."""
+    notes = []
+    for e in m.events:
+        for n in (e.notes if e.kind == "chord" else []):
+            x = {"midi": n.midi, "staff": n.staff, "voice": e.voice, "onset": str(F(e.onset or 0)),
+                 "dur": str(F(e.dur or 0)), "conf": round(float(min(n.conf, e.conf)), 3),
+                 "pconf": round(float(n.pconf), 3)}
+            if n.tie_stop:
+                x["tie"] = "stop"
+            notes.append(x)
+        for g in e.graces:
+            for n in g.notes:
+                notes.append({"midi": n.midi, "staff": n.staff, "voice": e.voice, "onset": str(F(e.onset or 0)),
+                              "dur": "0", "grace": True, "conf": round(float(n.conf), 3),
+                              "pconf": round(float(n.pconf), 3)})
+    return notes
+
+
+def report(res, timing=None, source=None, readings=None):
+    """The .reader.json content of a solved system. readings: {bar index:
+    [(k, file name, measure read the k-th other way)]} (see write_outputs):
+    listed per bar as "readings" with their notes, for the recording to
+    choose from (sheet2synth.readings)."""
     ms = []
     for i, m in enumerate(res.measures):
-        notes = []
-        for e in m.events:
-            for n in (e.notes if e.kind == "chord" else []):
-                notes.append({"midi": n.midi, "staff": n.staff, "voice": e.voice, "onset": str(F(e.onset or 0)),
-                              "dur": str(F(e.dur or 0)), "conf": round(float(min(n.conf, e.conf)), 3),
-                              "pconf": round(float(n.pconf), 3)})
-            for g in e.graces:
-                for n in g.notes:
-                    notes.append({"midi": n.midi, "staff": n.staff, "voice": e.voice, "onset": str(F(e.onset or 0)),
-                                  "dur": "0", "grace": True, "conf": round(float(n.conf), 3),
-                                  "pconf": round(float(n.pconf), 3)})
         ms.append({"index": i, "x0": round(m.x0, 1), "x1": round(m.x1, 1),
                    "length": str(m.length) if m.length is not None else None,
                    "nominal": str(m.nominal) if m.nominal is not None else None,
                    "pickup": m.pickup, "conf": round(float(m.conf), 3), "cost": round(float(m.cost), 3),
-                   "status": m.status, "notes": notes,
-                   "alternatives": m.alternatives if m.conf < 0.95 else []})
+                   "status": m.status, "notes": _notes(m),
+                   "alternatives": m.alternatives if m.conf < 0.95 else [],
+                   "readings": [{"k": k, "file": f, "length": str(r.length), "cost": round(float(r.cost), 3),
+                                 "status": r.status, "notes": _notes(r)}
+                                for k, f, r in (readings or {}).get(i, [])]})
     return {"schema": 1, "source": source, "n_staves": res.n_staves, "interline": round(res.interline, 3),
             "clefs": [list(c) for c in res.clefs], "key": res.key,
             "time": list(res.time) if res.time else None, "measures": ms, "log": res.log,
@@ -142,10 +157,24 @@ def report(res, timing=None, source=None):
 
 
 def write_outputs(res, out_dir, stem, timing=None, source=None):
+    """<stem>.musicxml (the reading), <stem>.reader.json and, for the bars
+    with readings that sound different (Measure.readings),
+    <stem>.alt<k>.musicxml: the system with each such bar read its k-th
+    other way (k = 1..3), for omrfix.splice."""
     xml = os.path.join(out_dir, stem + ".musicxml")
     _mx.write(res, xml)
+    readings = {}
+    for k in range(1, _assemble.N_READINGS + 1):
+        got = _assemble.reading_result(res, k)
+        if got is None:
+            break
+        alt, bars = got
+        name = f"{stem}.alt{k}.musicxml"
+        _mx.write(alt, os.path.join(out_dir, name))
+        for i in bars:
+            readings.setdefault(i, []).append((k, name, alt.measures[i]))
     with open(os.path.join(out_dir, stem + ".reader.json"), "w", encoding="utf-8") as f:
-        json.dump(report(res, timing, source), f, indent=1, default=str)
+        json.dump(report(res, timing, source, readings), f, indent=1, default=str)
     return xml
 
 

@@ -678,8 +678,11 @@ def align(notes, meta, tr, anchors=None, split=60, log=print, check=None, timing
         f"warp {how['warp']}; {len(tied)} missed ties merged; "
         f"{len(allp) - len(m)} audio notes ignored; "
         f"MIDI starts at {offset:.2f} s of the audio")
+    # which recorded note each heard sheet note is: (written beat, the recorded
+    # pitch, its onset s), for readings.choose (the notes another bar has)
+    heard_as = [(float(sb[k]), int(ap[l]), float(on[l])) for k, l in m.items()]
     return {"notes": out, "pedal": pedal, "warp": warp, "offset": offset, "t_cut": t_cut,
-            "stats": stats, "meta": meta_out, "beat_map": beat_map,
+            "stats": stats, "meta": meta_out, "beat_map": beat_map, "heard_as": heard_as,
             "report": {"score_only": rep_s, "octave_shifts": octs, "misreads_fixed": rep_fix,
                        "misreads_refused": rep_kept,
                        "ties_merged": rep_tie,

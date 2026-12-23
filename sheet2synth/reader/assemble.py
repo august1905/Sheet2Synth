@@ -9,6 +9,7 @@ Pitches are SOUNDING pitches (ottava applied).
 """
 from __future__ import annotations
 
+import copy
 import math
 from fractions import Fraction as F
 
@@ -41,6 +42,8 @@ TUPLET_N = {"tuplet_2": 2, "tuplet_3": 3, "tuplet_4": 4, "tuplet_5": 5, "tuplet_
 OTTAVA = {"ottava_8va": 1, "ottava_8vb": -1, "ottava_15ma": 2, "ottava_15mb": -2}
 C_OVERFULL = 15.0     # a bar that only reads longer than its time signature
 C_SPLIT = 1.0         # reading a one-voice-looking staff as two voices
+N_SOLS = 8            # readings the solver returns per bar (the best first)
+N_READINGS = 3        # alternative readings kept per bar that SOUND different from the best
 # time signatures: a digit the net is less sure of than TS_SURE leaves the
 # meter to the notes; one seen at TS_SEEN marks that a time signature is
 # printed there at all (fonts the net knows read 0.9+; a jazz font's 6 read
@@ -1622,6 +1625,17 @@ class Assembler:
                 if not (0 <= c < w):
                     continue
                 rows = np.nonzero(sub[:, c])[0]
+                if not rows.size:
+                    # two ties meeting at a head often leave a gap right over
+                    # it, which the closing bridged: the arc on either side of
+                    # the gap is where they meet. Regression (The Name of Life,
+                    # Hisaishi: an eighth tied to a quarter tied to a half, a
+                    # 4-pixel gap over the quarter; the eighth was tied to the
+                    # half and the quarter played again)
+                    lc = next((j for j in range(c - 1, max(-1, c - k - 1), -1) if colsum[j]), None)
+                    rc = next((j for j in range(c + 1, min(w, c + k + 1)) if colsum[j]), None)
+                    if lc is not None and rc is not None:
+                        rows = np.concatenate([np.nonzero(sub[:, lc])[0], np.nonzero(sub[:, rc])[0]])
                 if rows.size and abs(y + float(rows.mean()) - h.y) <= 1.2 * il and cusp(c):
                     mid.append(h)
             chain = [hl] + sorted(mid, key=lambda h: h.x) + [hr]
@@ -2757,12 +2771,13 @@ class Assembler:
             sev, groups = self._solver_input(m, solvable, chains)
             chain_staff = {e.chain: e.staff for e in solvable}
             sols = rhythm.solve(sev, len(chains), groups, Lt, il, short_cost=short_cost, chain_staff=chain_staff,
-                                anchored=self._anchored(solvable), beat=beat) if sev else []
+                                anchored=self._anchored(solvable), beat=beat, n_alt=N_SOLS) if sev else []
             if sols and Lt is not None and sols[0].cost > C_OVERFULL:
                 # fitting the time signature takes more changes than a bar
                 # longer than it costs (a meter not in force, a missed change)
                 free = rhythm.solve(sev, len(chains), groups, None, il, chain_staff=chain_staff,
-                                    anchored=self._anchored(solvable), max_len=rhythm.ticks(32), beat=beat)
+                                    anchored=self._anchored(solvable), max_len=rhythm.ticks(32), beat=beat,
+                                    n_alt=N_SOLS)
                 free = [s_ for s_ in free if s_.length > Lt]
                 for s_ in free:
                     s_.cost += C_OVERFULL
@@ -2772,7 +2787,8 @@ class Assembler:
             if not sols and sev:
                 # nothing consistent within the time signature: let the bar be as long as it reads
                 sols = rhythm.solve(sev, len(chains), groups, None, il, chain_staff=chain_staff,
-                                    anchored=self._anchored(solvable), max_len=rhythm.ticks(32), beat=beat)
+                                    anchored=self._anchored(solvable), max_len=rhythm.ticks(32), beat=beat,
+                                    n_alt=N_SOLS)
                 for s_ in sols:
                     s_.cost += C_OVERFULL
                     s_.details.append("overfull")
@@ -2825,8 +2841,10 @@ class Assembler:
             m.conf = float(1 - math.exp(-max(0.0, gap) / 3.0)) * (1.0 if best.cost < 3 else math.exp(-(best.cost - 3) / 6))
             m.status = ";".join(sorted(set(best.details)))
             m.alternatives = [self._alt_summary(m, sev, s_, groups) for s_ in sols[1:4]]
+            m.readings, m.solver_input = distinct_readings(sev, sols), (sev, groups)
             m.length = F(best.length, rhythm.TPQ)
         else:
+            m.readings, m.solver_input = [], None
             m.length = L_nom if L_nom else F(4)
             m.cost = 0.0 if not sev else 30.0
             m.conf = 1.0 if not sev else 0.0
@@ -3344,38 +3362,13 @@ class Assembler:
         return chains
 
     def _apply(self, m, sev, sol, groups):
-        T = rhythm.TPQ
         for se in sev:
             e = se.ev
-            qi = sol.choice.get(se.idx, 0)
-            if qi is None or qi < 0:
-                e.dropped = True
-                e.onset, e.dur = F(sol.onsets.get(se.idx, 0), T), F(0)
-                e.cand = e.cands[0]
-                continue
-            e.dropped = False
-            e.cand = e.cands[qi]
-            e.onset = F(sol.onsets[se.idx], T)
-            e.dur = F(sol.durs[se.idx], T)
-            g = se.group
-            e.tuplet, e.ratio, e.tuplet_pos = None, F(1), None
-            if g is not None:
-                go = groups[g][sol.ratios[g]]
-                if go.tuplet:
-                    e.tuplet = go.tuplet
-                    e.ratio = go.ratio
+            e.dropped, e.onset, e.dur, e.cand, tup, ratio = _timing(se, sol, groups)
+            if not e.dropped:
+                e.tuplet, e.ratio, e.tuplet_pos = tup, ratio, None
         m.events = [e for e in m.events if not getattr(e, "dropped", False)]
-        # tuplet start/stop per group
-        by = {}
-        for se in sev:
-            e = se.ev
-            if e.tuplet and se.group is not None and not getattr(e, "dropped", False):
-                by.setdefault(se.group, []).append(e)
-        for g, es in by.items():
-            es.sort(key=lambda e: e.onset)
-            es[0].tuplet_pos = "start"
-            if len(es) > 1:
-                es[-1].tuplet_pos = "stop"
+        _tuplet_ends([(se, se.ev) for se in sev if not se.ev.dropped])
         # confidence per event: its candidate cost
         for se in sev:
             e = se.ev
@@ -3490,6 +3483,131 @@ def close_seams(dets, system):
         staves.append(t)
     ns = staffmod.System(staves, system.width, int(keep.sum()), system.interline)
     return nd, ns, stripes
+
+
+def _timing(se, sol, groups):
+    """(dropped, onset, duration, candidate, tuplet, ratio) of solver event se
+    in solution sol (quarters)."""
+    T = rhythm.TPQ
+    e = se.ev
+    qi = sol.choice.get(se.idx, 0)
+    if qi is None or qi < 0:
+        return True, F(sol.onsets.get(se.idx, 0), T), F(0), e.cands[0], None, F(1)
+    tup, ratio = None, F(1)
+    if se.group is not None:
+        go = groups[se.group][sol.ratios[se.group]]
+        if go.tuplet:
+            tup, ratio = go.tuplet, go.ratio
+    return False, F(sol.onsets[se.idx], T), F(sol.durs[se.idx], T), e.cands[qi], tup, ratio
+
+
+def _tuplet_ends(pairs):
+    """Tuplet start/stop per tuplet group: pairs of (solver event, the event
+    written for it), the dropped ones left out."""
+    by = {}
+    for se, e in pairs:
+        if e.tuplet and se.group is not None:
+            by.setdefault(se.group, []).append(e)
+    for es in by.values():
+        es.sort(key=lambda e: e.onset)
+        es[0].tuplet_pos = "start"
+        if len(es) > 1:
+            es[-1].tuplet_pos = "stop"
+
+
+def _sound(sev, sol):
+    """What a reading of a bar sounds like: (onset, duration, pitches) of each
+    chord it keeps (rests and dropped chords sound nothing)."""
+    out = []
+    for se in sev:
+        if se.ev.kind != "chord":
+            continue
+        qi = sol.choice.get(se.idx, 0)
+        if qi is not None and qi < 0:
+            continue
+        out.append((sol.onsets.get(se.idx, 0), sol.durs.get(se.idx, 0),
+                    tuple(sorted(n.midi for n in se.ev.notes))))
+    return tuple(sorted(out))
+
+
+def distinct_readings(sev, sols, n=N_READINGS):
+    """The next solutions after the best (sols[0]) that sound different from
+    it and from each other, at most n, cheapest first. Readings that differ
+    only in their rests sound the same: the recording cannot tell them apart."""
+    seen = {_sound(sev, sols[0])} if sols else set()
+    out = []
+    for s_ in sols[1:]:
+        k = _sound(sev, s_)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(s_)
+        if len(out) >= n:
+            break
+    return out
+
+
+def reading_measure(m, k):
+    """Measure m read its k-th alternative way (1-based, m.readings), as a
+    copy: its events carry that reading's onsets, durations and tuplets (the
+    events' notes and grace notes are shared with m). None if m has no k-th
+    reading."""
+    if not 1 <= k <= len(m.readings) or m.solver_input is None:
+        return None
+    sev, groups = m.solver_input
+    sol = m.readings[k - 1]
+    L = F(sol.length, rhythm.TPQ)
+    in_sev = {id(se.ev) for se in sev}
+    kept = {id(e) for e in m.events}
+    voice_of = {}
+    for e in m.events:
+        voice_of.setdefault(e.chain, e.voice)
+    pairs = []
+    for se in sev:
+        e = copy.copy(se.ev)
+        dropped, e.onset, e.dur, e.cand, tup, ratio = _timing(se, sol, groups)
+        if dropped:
+            continue
+        e.dropped = False
+        e.tuplet, e.ratio, e.tuplet_pos = tup, ratio, None
+        if id(se.ev) not in kept:
+            # dropped by the chosen reading: its voice was not numbered, its
+            # chain's was; and it has no beams or graces of its own written
+            e.voice = voice_of.get(e.chain, 4 * (e.staff - 1) + 1)
+            e.beam_tags, e.graces = [], []
+        pairs.append((se, e))
+    _tuplet_ends(pairs)
+    evs = [e for _, e in pairs]
+    for e in m.events:
+        if id(e) not in in_sev:          # a whole-bar rest: as long as the bar
+            r = copy.copy(e)
+            if r.measure_rest:
+                r.onset, r.dur = F(0), L
+            evs.append(r)
+    out = copy.copy(m)
+    out.events = evs
+    out.length = L
+    out.cost = float(sol.cost)
+    out.status = ";".join(sorted(set(sol.details)))
+    out.alternatives, out.readings, out.solver_input = [], [], None
+    return out
+
+
+def reading_result(res, k):
+    """The system read with every bar that has a k-th alternative reading
+    (Measure.readings) read that way, the others as chosen: (SystemResult,
+    indices of the bars read the other way), or None if no bar has one."""
+    ms, alt = [], []
+    for i, m in enumerate(res.measures):
+        r = reading_measure(m, k)
+        if r is not None:
+            alt.append(i)
+        ms.append(r or m)
+    if not alt:
+        return None
+    out = copy.copy(res)
+    out.measures = ms
+    return out, alt
 
 
 def assemble(dets, state=None, system=None, opts=None):

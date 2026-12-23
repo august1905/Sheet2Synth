@@ -929,7 +929,7 @@ def expected_lengths(root, L):
 
 
 def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, progress=None,
-            variants=VARIANTS):
+            variants=VARIANTS, bad=None):
     """items: [(image path, mxl path)] of the systems; lengths: the bar length
     (quarters) each system should have, or a list with one per bar (a
     system with 3/8, 4/8 and 7/8 bars); run_omr(images, out_dir, scale,
@@ -937,7 +937,10 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
     as it goes. Returns {image: fixed path} for the systems that changed, and
     writes omr/fixes.txt. progress(fraction, detail) during the re-reads.
     variants: the re-reads [(name, scale, switches)] (() = none: only the
-    voice fix and the false-barline merge)."""
+    voice fix and the false-barline merge). bad: a dict to fill with {image:
+    ([indices of the bars that still don't add up], renumbered)}, renumbered
+    when the bars are no longer the first reading's (some joined, or another
+    reading's barlines)."""
     out, report, todo, roots, prot, voiced, joins = {}, [], [], {}, {}, set(), {}
     lens = {}   # per system: its lengths, per bar of the first reading after its joins
 
@@ -1042,6 +1045,11 @@ def improve(items, lengths, odir, run_omr, log=print, check=None, protect=None, 
         left = sum(len(bad_bars(out.get(img, roots[img]), img)) for img in todo)
         log(f"sheet check: {n_bad - left} of {n_bad} fixed"
             + (f"; {left} left to the recording's timing" if left else ""))
+    if bad is not None:
+        for img in roots:
+            fin = out.get(img, roots[img])
+            bad[img] = (bad_bars(fin, img),
+                        bool(joins[img]) or len(bar_stats(fin)) != len(bar_stats(roots[img])))
     paths = {}
     os.makedirs(odir, exist_ok=True)
     for img, root in out.items():

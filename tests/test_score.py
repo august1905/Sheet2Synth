@@ -209,3 +209,92 @@ TWO_BARS = """<?xml version="1.0" encoding="UTF-8"?>
 <note><grace/><pitch><step>F</step><octave>4</octave></pitch><voice>1</voice><type>eighth</type></note>
 <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>whole</type></note>
 </measure></part></score-partwise>"""
+
+
+# ---------------------------------------------------------------- ties
+def _n(step, octave, dur, voice, typ, tie=None, alter=0, chord=False, staff=1):
+    t = f'<tie type="{tie}"/>' if tie else ""
+    a = f"<alter>{alter}</alter>" if alter else ""
+    c = "<chord/>" if chord else ""
+    nots = f'<notations><tied type="{tie}"/></notations>' if tie else ""
+    return (f"<note>{c}<pitch><step>{step}</step>{a}<octave>{octave}</octave></pitch><duration>{dur}</duration>"
+            f"{t}<voice>{voice}</voice><type>{typ}</type><staff>{staff}</staff>{nots}</note>")
+
+
+def _system(*bars, divisions=2, time=True):
+    attrs = (f"<attributes><divisions>{divisions}</divisions><key><fifths>-5</fifths></key>"
+             + ("<time><beats>4</beats><beat-type>4</beat-type></time>" if time else "")
+             + "<clef><sign>G</sign><line>2</line></clef></attributes>")
+    ms = "".join(f'<measure number="{i + 1}">{attrs if i == 0 else ""}{b}</measure>' for i, b in enumerate(bars))
+    return ('<?xml version="1.0" encoding="UTF-8"?><score-partwise version="3.1"><part-list>'
+            '<score-part id="P1"><part-name>P</part-name></score-part></part-list>'
+            f'<part id="P1">{ms}</part></score-partwise>')
+
+
+def _write_xml(tmp_path, name, text):
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+# The Name of Life (Joe Hisaishi), the first bar: a chord, then E-flat 5 an
+# eighth tied to a quarter in the upper voice, and B-flat 4 an eighth tied to
+# a half in the lower one.
+HISAISHI_BAR1 = (_n("B", 4, 3, 1, "quarter", alter=-1) + _n("C", 5, 3, 1, "quarter", chord=True)
+                 + _n("F", 5, 3, 1, "quarter", chord=True)
+                 + _n("E", 5, 1, 1, "eighth", "start", alter=-1) + _n("E", 5, 2, 1, "quarter", "stop", alter=-1)
+                 + _n("A", 5, 2, 1, "quarter", alter=-1)
+                 + "<backup><duration>8</duration></backup>"
+                 + _n("G", 4, 2, 2, "quarter", alter=-1) + _n("A", 4, 1, 2, "eighth", alter=-1)
+                 + _n("B", 4, 1, 2, "eighth", "start", alter=-1) + _n("B", 4, 4, 2, "half", "stop", alter=-1))
+
+
+def test_tied_notes_in_two_voices_are_held_not_struck_again(tmp_path):
+    """Regression (The Name of Life, Joe Hisaishi: 25 tied notes in 11 systems
+    played twice). music21's stripTies flattened the staff's voices: the
+    E-flat's tie swallowed the next voice's notes and the B-flat tied over
+    beat 3 was struck again there. Ties join note to note, by pitch."""
+    data = score.read_chunk([_write_xml(tmp_path, "h.musicxml", _system(HISAISHI_BAR1))], 1)
+    ev = sorted((o, d, p) for o, d, ps, g in data["measures"][0]["staves"][0]["events"] for p in ps)
+    assert ev == [(0.0, 1.0, 66), (0.0, 1.5, 70), (0.0, 1.5, 72), (0.0, 1.5, 77),
+                  (1.0, 0.5, 68), (1.5, 1.5, 75), (1.5, 2.5, 70), (3.0, 1.0, 80)]
+    assert data["measures"][0]["len"] == 4.0
+    # a chord stays one event
+    assert (0.0, 1.5, [70, 72, 77], False) in data["measures"][0]["staves"][0]["events"]
+
+
+def test_a_chain_of_ties_over_the_barline_is_one_note(tmp_path):
+    bar1 = _n("C", 5, 4, 1, "half") + _n("E", 5, 2, 1, "quarter") + _n("G", 5, 2, 1, "quarter", "start")
+    bar2 = (_n("G", 5, 8, 1, "whole", "continue").replace('<tie type="continue"/>', '<tie type="stop"/><tie type="start"/>')
+            .replace('<tied type="continue"/>', '<tied type="stop"/><tied type="start"/>'))
+    bar3 = _n("G", 5, 4, 1, "half", "stop") + _n("G", 5, 4, 1, "half")
+    data = score.read_chunk([_write_xml(tmp_path, "c.musicxml", _system(bar1, bar2, bar3))], 1)
+    evs = [m["staves"][0]["events"] for m in data["measures"]]
+    assert (3.0, 7.0, [79], False) in evs[0]
+    assert evs[1] == [] and evs[2] == [(2.0, 2.0, [79], False)]   # the last G is struck again
+    assert [m["len"] for m in data["measures"]] == [4.0, 4.0, 4.0]
+
+
+def test_a_tie_with_no_note_to_end_on_does_not_join_a_later_one(tmp_path):
+    """A tie start whose next note of that pitch has no tie stop went nowhere:
+    a later tie stop of that pitch is not joined to it."""
+    bar1 = _n("G", 5, 2, 1, "quarter", "start") + _n("G", 5, 2, 1, "quarter") + _n("A", 5, 4, 1, "half")
+    bar2 = _n("G", 5, 8, 1, "whole", "stop")
+    data = score.read_chunk([_write_xml(tmp_path, "n.musicxml", _system(bar1, bar2))], 1)
+    evs = [m["staves"][0]["events"] for m in data["measures"]]
+    assert (0.0, 1.0, [79], False) in evs[0] and (1.0, 1.0, [79], False) in evs[0]
+    assert evs[1] == [(0.0, 4.0, [79], False)]
+
+
+def test_a_tie_over_the_system_break_is_one_note(tmp_path):
+    """Regression (The Name of Life: three notes tied from the end of a system
+    into the next were played again on its downbeat): the reader writes the
+    tie's start in one system and its stop in the next; stitch joins them."""
+    a = _system(_n("C", 5, 4, 1, "half") + _n("E", 5, 4, 1, "half", "start"))
+    b = _system(_n("E", 5, 4, 1, "half", "stop") + _n("D", 5, 4, 1, "half"), time=False)
+    c = _system(_n("D", 5, 4, 1, "half") + _n("C", 5, 4, 1, "half"), time=False)   # no tie: struck again
+    chunks = [{"data": score.read_chunk([_write_xml(tmp_path, f"{k}.musicxml", x)], 1), "t": float(i)}
+              for i, (k, x) in enumerate((("a", a), ("b", b), ("c", c)))]
+    notes, meta, _ = score.stitch(chunks, (4, 4))
+    assert [(n["start"], n["dur"], n["pitch"]) for n in notes] == [
+        (0.0, 2.0, 72), (2.0, 4.0, 76), (6.0, 2.0, 74), (8.0, 2.0, 74), (10.0, 2.0, 72)]

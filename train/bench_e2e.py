@@ -31,7 +31,10 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-QA = os.path.join(ROOT, "_dev", "qa2", "runs")
+# where the finished song folders are (a git worktree has none: point it at
+# the main checkout with $S2S_SONGS_ROOT)
+SONGS_ROOT = os.environ.get("S2S_SONGS_ROOT") or ROOT
+QA = os.path.join(SONGS_ROOT, "_dev", "qa2", "runs")
 SONGS = {   # name -> finished song folder (read only)
     "gymnopedie": os.path.join(QA, "Erik Satie, Gymnopédie No. 1"),
     "anomalie": os.path.join(QA, "anomalie"),
@@ -40,13 +43,15 @@ SONGS = {   # name -> finished song folder (read only)
     "hugo": os.path.join(QA, "hugo_nocturne"),
     "season": os.path.join(QA, "season the music\U0001f9c2"),
     "sunny": os.path.join(QA, "sunny"),
-    "skating": os.path.join(ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
+    "skating": os.path.join(SONGS_ROOT, "Vince Guaraldi Trio - Skating (Piano Transcription)"),
     # jazz hand font, meter changing bar by bar (7/8 6/8 3/8 4/8 3/4 4/4), key changes
-    "delusion": os.path.join(ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
+    "delusion": os.path.join(SONGS_ROOT, "No One Can Keep Up With This 7 8… (Hiromi Transcription)"),
+    # two voices per staff with ties between them, ties chained over 3 notes and over system breaks
+    "hisaishi": os.path.join(SONGS_ROOT, "The Name of Life Joe Hisaishi Transcription and Harmonic Analysis"),
 }
-LOCAL_VIDEO = {"cute": os.path.join(ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
+LOCAL_VIDEO = {"cute": os.path.join(SONGS_ROOT, "_dev", "qa2", "app", "media", "cute_av.mp4")}
 STATS = ("score_notes", "matched_pct", "score_only", "misreads_fixed", "moved_in_bar", "octave_shifts",
-         "audio_only_ignored", "onset_f1_50ms")
+         "audio_only_ignored", "onset_f1_50ms", "ties_merged")
 
 
 def video_of(name, folder):
@@ -91,6 +96,12 @@ def run_one(name, folder, engine, out_root, py):
             rec["bad_bars_after"] = int(m.group(2)) - int(m.group(1))
         if "don't add up; left to the recording" in l:
             rec["bad_bars_after"] = rec.get("bad_bars_before")
+        # the reader's other readings, chosen by the recording: bars read again, then checked again
+        m = re.match(r"recording: (\d+) of (\d+) (?:doubtful|unsure) bar\(s\) read .*; "
+                     r"(\d+) bar\(s\) don't add up", l)
+        if m:
+            rec["readings_heard"], rec["readings_checked"] = int(m.group(1)), int(m.group(2))
+            rec["bad_bars_after"] = int(m.group(3))
         m = re.match(r"OMR failed on (\d+) system", l)
         if m:
             rec["failed_systems"] = int(m.group(1))
@@ -109,8 +120,8 @@ def run_one(name, folder, engine, out_root, py):
 
 
 def table(recs):
-    cols = ["engine", "bars", "bad_bars_before", "bad_bars_after", "score_notes", "matched_pct", "score_only",
-            "misreads_fixed", "moved_in_bar", "audio_only_ignored", "onset_f1_50ms", "read_seconds", "seconds"]
+    cols = ["engine", "bars", "bad_bars_before", "bad_bars_after", "readings_heard", "score_notes", "matched_pct",
+            "score_only", "misreads_fixed", "moved_in_bar", "audio_only_ignored", "onset_f1_50ms", "read_seconds", "seconds"]
     out = []
     for song in dict.fromkeys(r["song"] for r in recs):
         out.append(f"\n### {song}\n| " + " | ".join(cols) + " |\n|" + "---|" * len(cols))

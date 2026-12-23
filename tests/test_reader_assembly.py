@@ -543,7 +543,7 @@ def test_musicxml_round_trip_and_sheet_check(name, tmp_path):
         assert m["len"] == pytest.approx(float(tm["len"])), f"bar {mi}"
         got = sorted((round(e[0], 4), p) for row in m["staves"] if row for e in row["events"]
                      if not e[3] for p in e[2])
-        # notes tied into (ties[k]) are joined to their first note by stripTies
+        # notes tied into (ties[k]) are joined to their first note by read_chunk
         want = sorted((round(float(n["onset"]), 4), p) for n in tm["notes"] if not n["grace"]
                       for p, tied in zip(n["midis"], n.get("ties") or [False] * len(n["midis"])) if not tied)
         assert got == want, f"bar {mi}"
@@ -556,6 +556,45 @@ def test_musicxml_round_trip_and_sheet_check(name, tmp_path):
         assert omrfix.fits(stat, L), f"bar {i} length {stat['len']} != {L}"
         assert omrfix.complete(root, i, L), f"bar {i} incomplete"
         assert omrfix.bar_errors(root, i) == 0, f"bar {i} column errors"
+
+
+def test_other_readings_of_an_unsure_bar_are_written_for_the_recording(tmp_path):
+    """A dotted quarter whose dot the net missed: the reader restores the dot
+    (the bar adds up) but is unsure; the next readings that sound different
+    (no dot and a gap, ...) are written as whole systems, <stem>.altK.musicxml,
+    with their notes in the .reader.json, for the recording to choose from
+    (sheet2synth.readings)."""
+    import json
+    from sheet2synth import reader as R
+    spec = {"fifths": 0, "time": (4, 4), "staves": 2, "clefs": [G, Fc],
+            "measures": [{"voices": [(1, "C5/4. D5/8 E5/2"), (2, "C3/1")]},
+                         {"voices": [(1, "C5/1"), (2, "C3/1")]}]}
+    d = toy.engrave(spec)
+    d.glyphs.remove(next(g for g in d.glyphs if g.cls == "dot_augmentation"))
+    res, _, _ = assemble.assemble(d)
+    _assert_exact(res, d.truth)                       # the reader's choice is the print
+    m = res.measures[0]
+    assert m.conf < 0.5 and len(m.readings) >= 2
+    sounds = [_notes(res, 0)]
+    for k in range(1, len(m.readings) + 1):
+        r = assemble.reading_measure(m, k)
+        sounds.append(sorted((F(e.onset), F(e.dur), n.midi) for e in r.events if e.kind == "chord" for n in e.notes))
+    assert len({tuple(x) for x in sounds}) == len(sounds)      # each sounds different
+    # the next one: the quarter as printed without its dot, D on beat 2
+    assert (F(1), F(1, 2), 74) in sounds[1]
+    R.write_outputs(res, str(tmp_path), "s")
+    rep = json.load(open(tmp_path / "s.reader.json", encoding="utf-8"))
+    rd = rep["measures"][0]["readings"]
+    assert [x["k"] for x in rd] == list(range(1, len(m.readings) + 1))
+    assert rep["measures"][1]["conf"] > 0.9            # a sure bar's other readings are far costlier
+    assert min(x["cost"] for x in rep["measures"][1]["readings"]) > max(x["cost"] for x in rd)
+    alt = score.read_chunk([str(tmp_path / rd[0]["file"])], 2)
+    best = score.read_chunk([str(tmp_path / "s.musicxml")], 2)
+    on = lambda mm: sorted((round(e[0], 3), p) for row in mm["staves"] if row  # noqa: E731
+                           for e in row["events"] if not e[3] for p in e[2])
+    assert on(alt["measures"][0]) != on(best["measures"][0])
+    assert (1.0, 74) in on(alt["measures"][0]) and (1.5, 74) in on(best["measures"][0])
+    assert {(float(F(n["onset"])), n["midi"]) for n in rd[0]["notes"]} >= {(1.0, 74)}
 
 
 def test_musicxml_shape_mirrors_audiveris(tmp_path):
@@ -781,3 +820,33 @@ def test_a_voice_skipping_time_where_a_time_signature_stands_is_the_wrong_meter(
     bar = _Bar({(7, 8): (9.99, "gap", F(7, 2)), (8, 8): (3.0, "gap", F(4)), (6, 8): (5.36, "", F(3))},
                (None, []))
     assert _settle([bar], (7, 8), [(7, 8), (6, 8), (8, 8)]) == [(6, 8)]
+
+
+def test_two_ties_meeting_over_a_head_with_a_gap_tie_through_it(tmp_path):
+    """Regression (The Name of Life, Joe Hisaishi: an eighth tied to a quarter
+    tied to a half, the two arcs meeting over the quarter with a 4-pixel gap
+    right at its centre): the eighth was tied straight to the half and the
+    quarter played again. The gap over a same-pitch head is where two ties meet."""
+    spec = _spec({"fifths": 0, "time": (4, 4), "measures": [
+        {"voices": [(1, "r/8 E5/8~ E5/4~ E5/2"), (2, "C3/1")]}]})
+    d = toy.engrave(spec)
+    _, _, a = assemble.assemble(d)
+    il = a.il
+    hs = sorted((h for h in a.heads if h.staff == 0), key=lambda h: h.x)   # the three E5s
+    assert len(hs) == 3
+    tie = np.zeros_like(d.masks["tie"])
+    canvas = np.zeros(tie.shape, np.uint8)
+    y = hs[1].y - 0.8 * il
+
+    def arc(x0, x1):
+        pts = [(x0 + (x1 - x0) * u / 12, y - 0.5 * il * np.sin(np.pi * u / 12)) for u in range(13)]
+        cv2.polylines(canvas, [np.round(np.array(pts)).astype(np.int32)], False, 1, 3)
+    arc(hs[0].x + 0.3 * il, hs[1].x - 3)
+    arc(hs[1].x + 3, hs[2].x - 0.3 * il)
+    canvas[:, int(round(hs[1].x)) - 2:int(round(hs[1].x)) + 2] = 0     # the gap over the quarter
+    tie[canvas > 0] = 1
+    res, _, _ = assemble.assemble(_engrave_with(spec, tie=tie))
+    xml = str(tmp_path / "chain.musicxml")
+    musicxml.write(res, xml)
+    top0 = score.read_chunk([xml], 2)["measures"][0]["staves"][0]["events"]
+    assert [e for e in top0 if 76 in e[2]] == [(0.5, 3.5, [76], False)]

@@ -204,10 +204,11 @@ def bar_detail(truth, pred, art, limit=8):
 def read_chunk_tied(path, n_staves):
     """score.read_chunk with ties joined note to note: a note continues the
     open tie of its own pitch on its staff only when it carries a tie stop.
-    (read_chunk's music21 stripTies flattens a staff's voices and joins by
-    adjacency: a tied note followed by the same pitch in another voice
-    swallows it, and two voices tied at once chain into one note.) The
-    difference between the two readings is what score.read_chunk loses."""
+    (read_chunk used music21's stripTies, which flattens a staff's voices and
+    joins by adjacency: a tied note followed by the same pitch in another
+    voice swallows it, and two voices tied at once chain into one note.)
+    score.read_chunk now joins note to note too (score.staff_events), so the
+    two readings agree; this one is kept to compare older runs."""
     from music21 import stream, harmony, chord as m21chord
     from sheet2synth import score
     sc = score._parse(path)
