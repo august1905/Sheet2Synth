@@ -93,3 +93,20 @@ def test_a_transcription_saved_by_another_listener_is_not_reused(tmp_path, monke
         return pipeline._transcription(str(tmp_path), "a.wav", lambda *a: None, lambda *a: None, None, name)
     get("bytedance"), get("ours"), get("ours")
     assert made == ["bytedance", "ours"]
+
+
+@pytest.mark.parametrize("second, kept", [(79.2, "first"), (90.6, "second")])
+def test_a_second_listen_that_hears_less_of_the_sheet_is_refused(tmp_path, monkeypatch, second, kept):
+    """Sunny: 80.7 % of the sheet heard, 79.2 % after learning its sound; Skating: more after it."""
+    pytest.importorskip("torch")
+    from sheet2synth import pipeline
+    from sheet2synth.listener import adapt
+    monkeypatch.setattr(audio, "load", lambda p: None)
+    monkeypatch.setattr(audio, "save", lambda tr, p: None)
+    monkeypatch.setattr(adapt, "learn", lambda *a, **k: ({"notes": []}, None))
+    first = {"stats": {"matched_pct": 80.7}}, {"notes": []}
+    res, tr = pipeline._second_listen(
+        str(tmp_path), {"learn": "on", "listener": "bytedance"}, "a.wav", first[1], first[0],
+        lambda t, a, b: {"stats": {"matched_pct": second}}, lambda *a: None, lambda *a: None, None)
+    assert (res is first[0] and tr is first[1]) == (kept == "first")
+    assert res["stats"]["matched_pct"] == (80.7 if kept == "first" else second)

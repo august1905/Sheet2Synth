@@ -1050,7 +1050,8 @@ def _second_listen(work, sn, apath, tr, res, run_align, log, prog, check):
     by the recording - teach the listener this organ registration or synth
     patch. "auto": always with a GPU (a few minutes), on a CPU only when the
     first listen heard the sheet poorly or the instrument doubles its notes.
-    Returns (alignment, transcription): the second ones, or the first."""
+    Returns (alignment, transcription): the second ones, or the first (also
+    when the second heard less of the sheet: Sunny, Anomalie, Delusion)."""
     from . import audio
     mode = _learn_mode(sn)
     if mode == "off":
@@ -1089,6 +1090,11 @@ def _second_listen(work, sn, apath, tr, res, run_align, log, prog, check):
         log(f"second listen skipped ({type(e).__name__}: {e})")
         return res, tr
     if res2 is None:
+        return res, tr
+    first, second = st.get("matched_pct") or 0.0, res2["stats"].get("matched_pct") or 0.0
+    if second < first:   # taught with the sheet's own notes, it should hear more of them, not fewer
+        log(f"second listen: {first}% -> {second}% of the sheet heard; the first listen stands")
+        st["second_listen_refused_pct"] = second
         return res, tr
     res2["stats"]["first_listen_matched_pct"] = st.get("matched_pct")
     res2["stats"]["second_listen"] = tag

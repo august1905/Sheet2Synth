@@ -372,3 +372,18 @@ What changed:
 - `bench_e2e.py --songs dna,guitarcenter,organ_solo,synth_solo`: the four
   keyboard videos the user picked (Rhodes/keys transcription, keys medley,
   organ solo, synth solo), converted once into `~/s2s_data/reader/keys_songs`.
+
+## Merged with the bar readings (2026-12-22)
+
+Both branches merged into homemade-reader and benched together on the 10 songs
+(CPU, `--learn auto`; old = ByteDance, before both merges; matched % of the sheet):
+Ballade 92.9 -> 92.7, Hugo 98.2 -> 97.8, Gymnopedie 98.0 -> 98.9, Cute 95.9 -> 95.7,
+Season 93.4 -> 94.6, Hisaishi 95.9 =, Skating 87.4 -> 90.6, Sunny 82.4 -> 80.7,
+Anomalie 82.4 -> 84.7, Delusion 68.8 -> 72.2.
+
+The CPU ("head") second listen ran on four songs and heard less of the sheet on
+three: Sunny 80.7 -> 79.2, Anomalie 84.7 -> 82.7, Delusion 72.2 -> 68.3 (Skating
+rose 88.7 -> 90.6). It is taught with the sheet's own notes, so hearing fewer of
+them means it went wrong: the first listen now stands unless the second hears at
+least as much. The figures above include that rule. Open: Sunny is still below
+ByteDance, and the time a refused second listen takes is spent for nothing.
