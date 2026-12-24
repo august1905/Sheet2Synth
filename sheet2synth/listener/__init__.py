@@ -56,7 +56,7 @@ def load_models(model="bytedance", device="cpu"):
     note, pedal = net.load_bytedance(BYTEDANCE_CKPT, device)
     _thresholds[model] = dict(THRESHOLDS)
     if model != "bytedance":
-        ck = torch.load(model, map_location="cpu", weights_only=False)
+        ck = torch.load(model, map_location="cpu", weights_only=True)
         note.load_state_dict(ck["note_model"], strict=True)
         if ck.get("pedal_model"):
             pedal.load_state_dict(ck["pedal_model"], strict=True)

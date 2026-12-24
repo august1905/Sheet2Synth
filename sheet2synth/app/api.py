@@ -59,6 +59,11 @@ OPTIONS_FILE = os.path.join("work", "convert_options.json")   # how the app made
 CONVERT_OPTS = ("key", "time", "bpm", "swing", "start", "end", "guitar", "align", "more", "recording")
 
 
+def _is_share(path) -> bool:
+    """A network path (\\\\server\\share): merely looking at one sends the user's login there."""
+    return str(path).strip().replace("\\", "/").startswith("//")
+
+
 def reconvert_options(folder: str):
     """Options to convert a library song again: the ones it was made with (app
     conversions), else just its source from song.json. None without a usable
@@ -75,6 +80,9 @@ def reconvert_options(folder: str):
         if isinstance(d, dict) and d.get("source"):
             opts = pick(d)
             break
+    paths = [opts.get("source"), opts.get("recording"), *(opts.get("more") if isinstance(opts.get("more"), list) else [])]
+    if any(_is_share(p) for p in paths if p) and not _is_share(folder):
+        return None          # this runs for every listed song, also ones from someone else
     src = str(opts.get("source") or "").strip()
     if not src or not (re.match(r"(?i)https?://", src) or os.path.isfile(src)):
         return None
@@ -658,8 +666,7 @@ class Api:
         if not e or not os.path.isdir(e["path"]):
             return None
         rel = ((e.get("meta") or {}).get("files") or {}).get(key)
-        p = os.path.join(e["path"], rel) if rel else None
-        return p if p and os.path.isfile(p) else None
+        return libmod.song_file(e["path"], key, rel)
 
     def _open(self, path):
         if not path:

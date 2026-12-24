@@ -1,6 +1,7 @@
 """The video's audio: decode it without system ffmpeg (PyAV) and transcribe it
 with the ByteDance high-resolution piano model (onsets, offsets, velocities,
 sustain pedal). Also writes the raw transcription as MIDI."""
+import hashlib
 import os
 import urllib.request
 
@@ -63,12 +64,23 @@ def extract(src, dst_base):
     return path
 
 
+# of Zenodo record 4034264's file (its published MD5 is 22b961b77c1878239fec963362097045)
+CKPT_SHA256 = "c3fa9730725bf4a762f1c14bc80cd5986eacda01b026f5a4a2525cd607876141"
+
+
 def _checkpoint(log):
     if os.path.exists(CKPT) and os.path.getsize(CKPT) > 1.6e8:
         return CKPT
     os.makedirs(os.path.dirname(CKPT), exist_ok=True)
     log("downloading piano transcription model (~165 MB, first use only)")
     urllib.request.urlretrieve(CKPT_URL, CKPT + ".part")
+    h = hashlib.sha256()
+    with open(CKPT + ".part", "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != CKPT_SHA256:
+        os.remove(CKPT + ".part")
+        raise RuntimeError("the downloaded piano transcription model failed its checksum; try again")
     os.replace(CKPT + ".part", CKPT)
     return CKPT
 

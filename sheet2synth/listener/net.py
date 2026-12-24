@@ -167,7 +167,7 @@ def from_bytedance(state):
 
 def load_bytedance(path, device="cpu"):
     """(NoteModel, PedalModel) with ByteDance's weights, strictly loaded."""
-    ck = torch.load(path, map_location="cpu", weights_only=False)["model"]
+    ck = torch.load(path, map_location="cpu", weights_only=True)["model"]
     models = []
     for key, cls in (("note_model", NoteModel), ("pedal_model", PedalModel)):
         sd, mel_w = from_bytedance(ck[key])

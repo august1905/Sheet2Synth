@@ -22,7 +22,7 @@ from datetime import datetime
 SCHEMA = 1
 # Bump when read_meta() gains or changes fields: cached entries made by an older
 # version are then re-read once (their files didn't change, so nothing else would).
-META_VERSION = 4   # 2: audio_offset, 3: first_bar, 4: source_kind / recording / pages
+META_VERSION = 5   # 2: audio_offset, 3: first_bar, 4: source_kind / recording / pages, 5: checked values
 INDEX_NAME = "library.json"
 SONG_MARKER = "synthesia.mid"
 # Folders under the output root that are never songs.
@@ -80,11 +80,47 @@ def meta_signature(folder: str) -> dict:
             "midi": _sig(os.path.join(folder, SONG_MARKER))}
 
 
+# what each of a song's openable files may be: song.json can come from someone
+# else, and "open" hands the file to Windows
+FILE_TYPES = {"midi": (".mid", ".midi"), "player": (".html",), "score": (".musicxml", ".mxl", ".xml"),
+              "tab": (".txt",)}
+
+
+def inside(folder, rel):
+    """Path of the existing file ``rel`` in ``folder``; None if it is missing or names
+    anything outside (absolute, drive, UNC, "..", a link out). Bad names are refused
+    before the disk or a network share is touched."""
+    if not rel or not isinstance(rel, str) or "\x00" in rel or ":" in rel or rel[0] in "/\\":
+        return None
+    parts = rel.replace("\\", "/").split("/")
+    if ".." in parts:
+        return None
+    path = os.path.join(folder, *parts)
+    if not os.path.isfile(path):
+        return None
+    root, real = (os.path.normcase(os.path.realpath(p)) for p in (folder, path))
+    return path if real.startswith(root.rstrip(os.sep) + os.sep) else None
+
+
+def song_file(folder, key, rel):
+    """inside(), for one of the song's openable files: only with its own file type."""
+    if not isinstance(rel, str) or not rel.lower().endswith(FILE_TYPES.get(key, ())):
+        return None
+    return inside(folder, rel)
+
+
 def _rel_if_exists(folder, rel):
-    if rel and isinstance(rel, str) and not os.path.isabs(rel):
-        if os.path.isfile(os.path.join(folder, rel)):
-            return rel.replace("\\", "/")
-    return None
+    return rel.replace("\\", "/") if inside(folder, rel) else None
+
+
+def _num(v, default=None):
+    """v if it is a finite number, else default (the page shows these as they are)."""
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e12
+    return v if ok else default
+
+
+def _str(v):
+    return v if isinstance(v, str) else None
 
 
 def find_audio(folder: str):
@@ -122,14 +158,14 @@ def read_meta(folder: str) -> dict:
     src = song if song is not None else info
     midi_path = os.path.join(folder, SONG_MARKER)
 
-    created = src.get("created") if song else None
+    created = _str(src.get("created")) if song else None
     if not created:
         try:
             created = datetime.fromtimestamp(os.path.getmtime(midi_path)).replace(
                 microsecond=0).isoformat()
         except OSError:
             created = None
-    duration = src.get("duration") if song else None
+    duration = _num(src.get("duration")) if song else None
     if duration is None and os.path.isfile(midi_path):
         duration = midi_duration(midi_path)
 
@@ -137,10 +173,11 @@ def read_meta(folder: str) -> dict:
              "tab": "guitar_tab.txt"}
     if song and isinstance(song.get("files"), dict):
         files.update({k: v for k, v in song["files"].items() if isinstance(v, str)})
-    files = {k: v for k, v in files.items() if os.path.isfile(os.path.join(folder, v))}
+    files = {k: v for k, v in files.items() if song_file(folder, k, v)}
 
     time_sig = src.get("time")
-    if not (isinstance(time_sig, (list, tuple)) and len(time_sig) == 2):
+    if not (isinstance(time_sig, (list, tuple)) and len(time_sig) == 2
+            and all(_num(v) is not None for v in time_sig)):
         time_sig = None
     aligned = bool(song.get("aligned")) if song else False
     align = song.get("align") if (song and aligned and isinstance(song.get("align"), dict)) else None
@@ -148,23 +185,23 @@ def read_meta(folder: str) -> dict:
     thumb = (_rel_if_exists(folder, song.get("thumbnail")) if song else None) or find_thumbnail(folder)
 
     return {
-        "title": (song.get("title") if song else None) or os.path.basename(folder),
-        "source": src.get("source") if song else None,
+        "title": (_str(song.get("title")) if song else None) or os.path.basename(folder),
+        "source": _str(src.get("source")) if song else None,
         "created": created,
         "duration": duration,
-        "bpm": src.get("bpm"),
-        "key_fifths": src.get("key_fifths"),
+        "bpm": _num(src.get("bpm")),
+        "key_fifths": _num(src.get("key_fifths")),
         "time": list(time_sig) if time_sig else None,
-        "measures": src.get("measures"),
-        "notes": src.get("notes"),
+        "measures": _num(src.get("measures")),
+        "notes": _num(src.get("notes")),
         "aligned": aligned,
         "align": align,
         "audio": audio,
-        "audio_offset": float((song or {}).get("audio_offset") or 0.0),
-        "first_bar": (song or {}).get("first_bar"),   # sheet number of MIDI bar 1 (None: unknown)
+        "audio_offset": float(_num((song or {}).get("audio_offset"), 0.0)),
+        "first_bar": _num((song or {}).get("first_bar")),   # sheet number of MIDI bar 1 (None: unknown)
         "source_kind": (song or {}).get("source_kind") or ("youtube" if re.match(r"(?i)https?://", str((song or {}).get("source") or "")) else ("video" if song and song.get("source") else None)),
         "recording": (song or {}).get("recording"),
-        "pages": (song or {}).get("pages"),
+        "pages": _num((song or {}).get("pages")),
         "thumbnail": thumb,
         "files": files,
         "legacy": song is None,
